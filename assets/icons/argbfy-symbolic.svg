@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- ARGBfy monochrome status icon: addressable LED ring around a prism -->
+  <circle cx="8" cy="8" r="5.55" fill="none" stroke="#ffffff" stroke-width="1.25" stroke-opacity="0.92"/>
+  <g fill="#ffffff">
+    <circle cx="8.00" cy="1.75" r="1.15"/>
+    <circle cx="13.41" cy="4.88" r="1.15"/>
+    <circle cx="13.41" cy="11.12" r="1.15"/>
+    <circle cx="8.00" cy="14.25" r="1.15"/>
+    <circle cx="2.59" cy="11.12" r="1.15"/>
+    <circle cx="2.59" cy="4.88" r="1.15"/>
+  </g>
+  <path d="M8.00 5.05 10.70 9.70 5.30 9.70Z" fill="none" stroke="#ffffff" stroke-width="1.15" stroke-linejoin="round"/>
+</svg>

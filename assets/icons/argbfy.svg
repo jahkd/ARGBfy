@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#171a2b"/>
+      <stop offset="1" stop-color="#07080f"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff2d95"/>
+      <stop offset="0.25" stop-color="#ffb020"/>
+      <stop offset="0.5" stop-color="#2ee68a"/>
+      <stop offset="0.75" stop-color="#22c3ff"/>
+      <stop offset="1" stop-color="#8a4dff"/>
+    </linearGradient>
+    <linearGradient id="prism" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.45" stop-color="#b9e6ff"/>
+      <stop offset="1" stop-color="#7c5cff"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="7" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+  <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="53.25" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="84" fill="none" stroke="url(#ring)" stroke-width="16" filter="url(#glow)"/>
+  <g filter="url(#glow)">
+    <circle cx="128" cy="34" r="9" fill="#ff2d95"/>
+    <circle cx="209.4" cy="81" r="9" fill="#ffb020"/>
+    <circle cx="209.4" cy="175" r="9" fill="#2ee68a"/>
+    <circle cx="128" cy="222" r="9" fill="#22c3ff"/>
+    <circle cx="46.6" cy="175" r="9" fill="#5b6cff"/>
+    <circle cx="46.6" cy="81" r="9" fill="#c44dff"/>
+  </g>
+  <path d="M128 74 178 160 78 160Z" fill="url(#prism)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M128 74 128 160 78 160Z" fill="#ffffff" fill-opacity="0.18"/>
+  <path d="M30 196 92 160" stroke="#ff5fb0" stroke-width="4" stroke-linecap="round" stroke-opacity="0.0"/>
+</svg>
