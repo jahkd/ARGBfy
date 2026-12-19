@@ -20,6 +20,9 @@ pub struct AppConfig {
     /// Optional WLED HTTP endpoints (e.g. ["192.168.1.42", "http://wled.local"]).
     #[serde(default)]
     pub wled_endpoints: Vec<String>,
+    /// Profile applied by 'argbfy daemon' at startup when no --profile flag is given.
+    #[serde(default)]
+    pub startup_profile: Option<String>,
 }
 
 fn default_luminosity() -> u8 {
@@ -33,6 +36,7 @@ impl Default for AppConfig {
             luminosity_curve: LuminosityCurve::Perceptual,
             zone_sizes: BTreeMap::new(),
             wled_endpoints: Vec::new(),
+            startup_profile: None,
         }
     }
 }

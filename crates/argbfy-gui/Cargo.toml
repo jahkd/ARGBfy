@@ -1,0 +1,21 @@
+[package]
+name = "argbfy-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "ARGBfy desktop utility and GNOME top-bar status icon"
+
+[[bin]]
+name = "argbfy-gui"
+path = "src/main.rs"
+
+[dependencies]
+argbfy-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+png = "0.17"

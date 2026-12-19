@@ -289,6 +289,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     luminosity,
                     curve,
                     device,
+                    zone: None,
                 };
                 if let Ok(resp) = send_request(&socket_path, &req) {
                     return print_daemon_result(resp);
@@ -332,6 +333,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     luminosity: Some(percent),
                     curve,
                     device,
+                    zone: None,
                 };
                 if let Ok(resp) = send_request(&socket_path, &req) {
                     return print_daemon_result(resp);
@@ -622,6 +624,118 @@ fn resize_and_persist(
     ))
 }
 
+fn apply_profile_to_zone(
+    ctrls: &mut [Box<dyn RgbController>],
+    profile_name: &str,
+    luminosity: Option<u8>,
+    curve: LuminosityCurve,
+    device: usize,
+    zone: usize,
+) -> Result<(String, Vec<String>), String> {
+    let prof =
+        find_profile(profile_name).ok_or_else(|| format!("profile '{profile_name}' not found"))?;
+    let ctrl = ctrls
+        .get_mut(device)
+        .ok_or_else(|| format!("device index {device} not found"))?;
+    if zone >= ctrl.zones().len() {
+        return Err(format!(
+            "zone index {zone} out of range (device has {} zones)",
+            ctrl.zones().len()
+        ));
+    }
+    let mut warnings = Vec::new();
+    if let Some(w) = prof
+        .apply_to_zone(ctrl.as_mut(), zone, luminosity, curve)
+        .map_err(|e| e.to_string())?
+    {
+        warnings.push(w);
+    }
+    Ok((
+        format!(
+            "Applied profile '{}' to [{}] {} zone {zone} ('{}')",
+            prof.name,
+            device,
+            ctrl.info().name,
+            ctrl.zones()[zone].name
+        ),
+        warnings,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_gradient_to_controllers(
+    ctrls: &mut [Box<dyn RgbController>],
+    palette: &[Rgb],
+    cycle_leds: usize,
+    luminosity: u8,
+    curve: LuminosityCurve,
+    device: Option<usize>,
+    zone: Option<usize>,
+) -> Result<String, String> {
+    use argbfy_core::color::scale_colors;
+    use argbfy_core::profile::{apply_zone_gradient, Profile, ProfileCategory, ProfileEffect};
+    if palette.is_empty() {
+        return Err("gradient needs at least one color stop".to_string());
+    }
+    if let (Some(d), Some(z)) = (device, zone) {
+        let ctrl = ctrls
+            .get_mut(d)
+            .ok_or_else(|| format!("device index {d} not found"))?;
+        let scaled = scale_colors(palette, luminosity, curve);
+        apply_zone_gradient(ctrl.as_mut(), z, &scaled, cycle_leds).map_err(|e| e.to_string())?;
+        return Ok(format!(
+            "Applied custom gradient ({} stops) at {luminosity}% luminosity to [{d}] zone {z}",
+            palette.len()
+        ));
+    }
+    let prof = Profile {
+        name: "Custom gradient".to_string(),
+        category: ProfileCategory::Custom,
+        description: String::new(),
+        effect: ProfileEffect::Gradient {
+            palette: palette.to_vec(),
+            cycle_leds,
+        },
+        luminosity: 100,
+    };
+    let indices = target_indices(ctrls.len(), device)?;
+    for idx in &indices {
+        prof.apply(ctrls[*idx].as_mut(), Some(luminosity), curve)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(format!(
+        "Applied custom gradient ({} stops) at {luminosity}% luminosity to {} device(s)",
+        palette.len(),
+        indices.len()
+    ))
+}
+
+/// Last lighting command applied through the daemon, replayed by SetLuminosity.
+#[derive(Debug, Clone)]
+enum LastAction {
+    Profile {
+        profile: String,
+        device: Option<usize>,
+        zone: Option<usize>,
+    },
+    Color {
+        color: Rgb,
+        device: Option<usize>,
+        zone: Option<usize>,
+    },
+    Gradient {
+        palette: Vec<Rgb>,
+        cycle_leds: usize,
+        device: Option<usize>,
+        zone: Option<usize>,
+    },
+    Mode {
+        mode: String,
+        color: Option<Rgb>,
+        device: Option<usize>,
+    },
+}
+
 fn run_daemon(
     socket_path: &Path,
     initial_config: &AppConfig,
@@ -638,6 +752,18 @@ fn run_daemon(
         ctrls.len()
     );
 
+    let startup_owned: Option<String> = startup_profile
+        .map(|s| s.to_string())
+        .or_else(|| config.startup_profile.clone());
+    let startup_profile = startup_owned.as_deref();
+    let mut active_profile: Option<String> = None;
+    let mut active_luminosity: u8 = config.default_luminosity.min(100);
+    let mut last_action: Option<LastAction> = startup_profile.map(|p| LastAction::Profile {
+        profile: p.to_string(),
+        device: None,
+        zone: None,
+    });
+
     if let Some(prof_name) = startup_profile {
         match apply_profile_to_controllers(
             &mut ctrls,
@@ -646,7 +772,10 @@ fn run_daemon(
             config.luminosity_curve,
             None,
         ) {
-            Ok((msg, _)) => println!("[daemon] {msg}"),
+            Ok((msg, _)) => {
+                println!("[daemon] {msg}");
+                active_profile = Some(prof_name.to_string());
+            }
             Err(e) => eprintln!("[daemon] startup profile '{prof_name}' failed: {e}"),
         }
     }
@@ -693,15 +822,149 @@ fn run_daemon(
                     .map(|(i, c)| c.snapshot(i))
                     .collect(),
             },
+            DaemonRequest::Status => DaemonResponse::State {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                devices: ctrls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| c.snapshot(i))
+                    .collect(),
+                active_profile: active_profile.clone(),
+                luminosity: active_luminosity,
+                curve: config.luminosity_curve,
+            },
             DaemonRequest::ApplyProfile {
                 profile,
                 luminosity,
                 curve,
                 device,
+                zone,
             } => {
-                match apply_profile_to_controllers(&mut ctrls, &profile, luminosity, curve, device)
-                {
-                    Ok((message, warnings)) => DaemonResponse::Ok { message, warnings },
+                let result = match (device, zone) {
+                    (Some(d), Some(z)) => {
+                        apply_profile_to_zone(&mut ctrls, &profile, luminosity, curve, d, z)
+                    }
+                    _ => apply_profile_to_controllers(
+                        &mut ctrls, &profile, luminosity, curve, device,
+                    ),
+                };
+                match result {
+                    Ok((message, warnings)) => {
+                        active_profile = Some(profile.clone());
+                        last_action = Some(LastAction::Profile {
+                            profile: profile.clone(),
+                            device,
+                            zone,
+                        });
+                        if let Some(l) = luminosity {
+                            active_luminosity = l.min(100);
+                        } else if let Some(p) = find_profile(&profile) {
+                            active_luminosity = p.luminosity.min(100);
+                        }
+                        DaemonResponse::Ok { message, warnings }
+                    }
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ApplyGradient {
+                palette,
+                cycle_leds,
+                luminosity,
+                curve,
+                device,
+                zone,
+            } => match apply_gradient_to_controllers(
+                &mut ctrls, &palette, cycle_leds, luminosity, curve, device, zone,
+            ) {
+                Ok(message) => {
+                    active_profile = Some("Custom gradient".to_string());
+                    last_action = Some(LastAction::Gradient {
+                        palette: palette.clone(),
+                        cycle_leds,
+                        device,
+                        zone,
+                    });
+                    active_luminosity = luminosity.min(100);
+                    DaemonResponse::Ok {
+                        message,
+                        warnings: Vec::new(),
+                    }
+                }
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::SetLuminosity { luminosity, curve } => {
+                let lum = luminosity.min(100);
+                let result: Result<(String, Vec<String>), String> = match last_action.clone() {
+                    Some(LastAction::Profile {
+                        profile,
+                        device,
+                        zone,
+                        ..
+                    }) => match (device, zone) {
+                        (Some(d), Some(z)) => {
+                            apply_profile_to_zone(&mut ctrls, &profile, Some(lum), curve, d, z)
+                        }
+                        _ => apply_profile_to_controllers(
+                            &mut ctrls,
+                            &profile,
+                            Some(lum),
+                            curve,
+                            device,
+                        ),
+                    },
+                    Some(LastAction::Color {
+                        color,
+                        device,
+                        zone,
+                        ..
+                    }) => apply_color_to_controllers(&mut ctrls, color, lum, curve, device, zone)
+                        .map(|m| (m, Vec::new())),
+                    Some(LastAction::Gradient {
+                        palette,
+                        cycle_leds,
+                        device,
+                        zone,
+                        ..
+                    }) => apply_gradient_to_controllers(
+                        &mut ctrls, &palette, cycle_leds, lum, curve, device, zone,
+                    )
+                    .map(|m| (m, Vec::new())),
+                    Some(LastAction::Mode {
+                        mode,
+                        color,
+                        device,
+                    }) => apply_mode_to_controllers(&mut ctrls, &mode, color, Some(lum), device)
+                        .map(|m| (m, Vec::new())),
+                    None => {
+                        let name = config
+                            .startup_profile
+                            .clone()
+                            .unwrap_or_else(|| "Dark Zero".to_string());
+                        apply_profile_to_controllers(&mut ctrls, &name, Some(lum), curve, None)
+                    }
+                };
+                match result {
+                    Ok((message, warnings)) => {
+                        active_luminosity = lum;
+                        DaemonResponse::Ok {
+                            message: format!("Luminosity {lum}%: {message}"),
+                            warnings,
+                        }
+                    }
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ReloadDevices => {
+                config = AppConfig::load();
+                drop(std::mem::take(&mut ctrls));
+                match detect_direct(&config) {
+                    Ok(fresh) => {
+                        ctrls = fresh;
+                        DaemonResponse::Ok {
+                            message: format!("Reloaded {} controller(s)", ctrls.len()),
+                            warnings: Vec::new(),
+                        }
+                    }
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
@@ -714,10 +977,19 @@ fn run_daemon(
             } => {
                 match apply_color_to_controllers(&mut ctrls, color, luminosity, curve, device, zone)
                 {
-                    Ok(message) => DaemonResponse::Ok {
-                        message,
-                        warnings: Vec::new(),
-                    },
+                    Ok(message) => {
+                        active_profile = Some(format!("Color {color}"));
+                        last_action = Some(LastAction::Color {
+                            color,
+                            device,
+                            zone,
+                        });
+                        active_luminosity = luminosity.min(100);
+                        DaemonResponse::Ok {
+                            message,
+                            warnings: Vec::new(),
+                        }
+                    }
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
@@ -727,10 +999,21 @@ fn run_daemon(
                 luminosity,
                 device,
             } => match apply_mode_to_controllers(&mut ctrls, &mode, color, luminosity, device) {
-                Ok(message) => DaemonResponse::Ok {
-                    message,
-                    warnings: Vec::new(),
-                },
+                Ok(message) => {
+                    active_profile = Some(format!("Mode {mode}"));
+                    last_action = Some(LastAction::Mode {
+                        mode: mode.clone(),
+                        color,
+                        device,
+                    });
+                    if let Some(l) = luminosity {
+                        active_luminosity = l.min(100);
+                    }
+                    DaemonResponse::Ok {
+                        message,
+                        warnings: Vec::new(),
+                    }
+                }
                 Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::ResizeZone { device, zone, size } => {

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/argbfy-core",
     "crates/argbfy-cli",
+    "crates/argbfy-gui",
 ]
 
 [workspace.package]

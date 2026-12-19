@@ -12,6 +12,8 @@ pub enum ProfileCategory {
     Utility,
     Gradient,
     Animated,
+    /// User-created profiles saved from the desktop utility or CLI.
+    Custom,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +147,123 @@ impl Profile {
         }
         Ok(warning)
     }
+}
+
+/// Apply a solid color (already luminosity-scaled by the caller) to one zone.
+pub fn apply_zone_color(ctrl: &mut dyn RgbController, zone_idx: usize, color: Rgb) -> Result<()> {
+    let count = ctrl
+        .zones()
+        .get(zone_idx)
+        .ok_or(ControllerError::InvalidZone(zone_idx, ctrl.zones().len()))?
+        .leds_count;
+    if count == 0 {
+        return Ok(());
+    }
+    ctrl.set_zone_leds(zone_idx, &vec![color; count])
+}
+
+/// Apply a cyclic gradient palette to one zone.
+pub fn apply_zone_gradient(
+    ctrl: &mut dyn RgbController,
+    zone_idx: usize,
+    palette: &[Rgb],
+    cycle_leds: usize,
+) -> Result<()> {
+    let count = ctrl
+        .zones()
+        .get(zone_idx)
+        .ok_or(ControllerError::InvalidZone(zone_idx, ctrl.zones().len()))?
+        .leds_count;
+    if count == 0 {
+        return Ok(());
+    }
+    let colors = if count == 1 {
+        vec![palette.first().copied().unwrap_or(Rgb::BLACK)]
+    } else {
+        interpolate_palette(palette, count, cycle_leds.max(1))
+    };
+    ctrl.set_zone_leds(zone_idx, &colors)
+}
+
+impl Profile {
+    /// Apply this profile to a single zone of a controller.
+    ///
+    /// Solid and gradient effects are written per zone. Hardware effects are
+    /// controller-wide on most devices, so they fall back to applying the mode
+    /// to the whole controller.
+    pub fn apply_to_zone(
+        &self,
+        ctrl: &mut dyn RgbController,
+        zone_idx: usize,
+        luminosity_override: Option<u8>,
+        curve: LuminosityCurve,
+    ) -> Result<Option<String>> {
+        let effective_lum = luminosity_override.unwrap_or(self.luminosity).min(100);
+        match &self.effect {
+            ProfileEffect::Solid { color } => {
+                apply_zone_color(ctrl, zone_idx, color.scale_luminosity(effective_lum, curve))?;
+                Ok(None)
+            }
+            ProfileEffect::Gradient {
+                palette,
+                cycle_leds,
+            } => {
+                let scaled = scale_colors(palette, effective_lum, curve);
+                apply_zone_gradient(ctrl, zone_idx, &scaled, *cycle_leds)?;
+                Ok(None)
+            }
+            ProfileEffect::HardwareMode { mode, .. } => {
+                let warning = self.apply(ctrl, luminosity_override, curve)?;
+                Ok(Some(warning.unwrap_or_else(|| {
+                    format!(
+                        "hardware mode '{mode}' is controller-wide; applied to all zones of '{}'",
+                        ctrl.info().name
+                    )
+                })))
+            }
+        }
+    }
+
+    /// Representative preview colors for swatches and gradient bars.
+    pub fn preview_palette(&self) -> Vec<Rgb> {
+        match &self.effect {
+            ProfileEffect::Solid { color } => vec![*color],
+            ProfileEffect::Gradient { palette, .. } => palette.clone(),
+            ProfileEffect::HardwareMode { color, mode } => match color {
+                Some(c) => vec![*c],
+                None => {
+                    if mode.eq_ignore_ascii_case("off") {
+                        vec![Rgb::BLACK]
+                    } else {
+                        [
+                            "#FF0000", "#FFFF00", "#00FF00", "#00FFFF", "#0000FF", "#FF00FF",
+                        ]
+                        .iter()
+                        .map(|h| h.parse().unwrap())
+                        .collect()
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Delete a saved profile JSON file by name. Built-in presets can be re-created with 'profile init'.
+pub fn delete_profile(name: &str) -> Result<bool> {
+    let path = AppConfig::profiles_dir().join(format!("{}.json", name.trim()));
+    if path.is_file() {
+        std::fs::remove_file(path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// True if the profile name matches one of the 19 built-in presets.
+pub fn is_builtin(name: &str) -> bool {
+    builtin_profiles()
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
 
 fn hex(s: &str) -> Rgb {

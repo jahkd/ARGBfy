@@ -1,4 +1,4 @@
-//! JSON-line IPC protocol over a local Unix domain socket for daemon <-> CLI communication.
+//! JSON-line IPC protocol over a local Unix domain socket for daemon <-> CLI/GUI communication.
 
 use crate::color::{LuminosityCurve, Rgb};
 use crate::controller::DeviceSnapshot;
@@ -12,17 +12,32 @@ use std::path::Path;
 pub enum DaemonRequest {
     Ping,
     List,
+    /// Full daemon state: devices, active profile, luminosity and curve.
+    Status,
     ApplyProfile {
         profile: String,
         luminosity: Option<u8>,
         curve: LuminosityCurve,
         device: Option<usize>,
+        /// Optional zone index (requires device).
+        #[serde(default)]
+        zone: Option<usize>,
     },
     SetColor {
         color: Rgb,
         luminosity: u8,
         curve: LuminosityCurve,
         device: Option<usize>,
+        zone: Option<usize>,
+    },
+    /// Apply a custom cyclic gradient palette.
+    ApplyGradient {
+        palette: Vec<Rgb>,
+        cycle_leds: usize,
+        luminosity: u8,
+        curve: LuminosityCurve,
+        device: Option<usize>,
+        #[serde(default)]
         zone: Option<usize>,
     },
     SetMode {
@@ -36,6 +51,13 @@ pub enum DaemonRequest {
         zone: usize,
         size: usize,
     },
+    /// Re-apply the last lighting command at a new luminosity.
+    SetLuminosity {
+        luminosity: u8,
+        curve: LuminosityCurve,
+    },
+    /// Re-read config.toml and re-detect all controllers.
+    ReloadDevices,
     Shutdown,
 }
 
@@ -48,6 +70,13 @@ pub enum DaemonResponse {
     },
     Devices {
         devices: Vec<DeviceSnapshot>,
+    },
+    State {
+        version: String,
+        devices: Vec<DeviceSnapshot>,
+        active_profile: Option<String>,
+        luminosity: u8,
+        curve: LuminosityCurve,
     },
     Ok {
         message: String,
@@ -73,4 +102,48 @@ pub fn send_request(socket_path: &Path, req: &DaemonRequest) -> std::io::Result<
     reader.read_line(&mut resp_line)?;
     serde_json::from_str(&resp_line)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Returns true when a daemon answers Ping on the socket.
+pub fn daemon_available(socket_path: &Path) -> bool {
+    matches!(
+        send_request(socket_path, &DaemonRequest::Ping),
+        Ok(DaemonResponse::Pong { .. })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_apply_profile_without_zone_deserializes() {
+        let raw = r#"{"op":"apply_profile","profile":"Dark Zero","luminosity":null,"curve":"perceptual","device":null}"#;
+        let req: DaemonRequest = serde_json::from_str(raw).unwrap();
+        match req {
+            DaemonRequest::ApplyProfile { zone, profile, .. } => {
+                assert!(zone.is_none());
+                assert_eq!(profile, "Dark Zero");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gradient_request_roundtrips() {
+        let req = DaemonRequest::ApplyGradient {
+            palette: vec![Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)],
+            cycle_leds: 16,
+            luminosity: 40,
+            curve: LuminosityCurve::Linear,
+            device: Some(0),
+            zone: Some(2),
+        };
+        let s = serde_json::to_string(&req).unwrap();
+        let back: DaemonRequest = serde_json::from_str(&s).unwrap();
+        assert!(matches!(
+            back,
+            DaemonRequest::ApplyGradient { zone: Some(2), .. }
+        ));
+    }
 }
