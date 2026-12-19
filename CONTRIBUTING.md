@@ -9,7 +9,8 @@ Contributions are welcome -- whether bug fixes, new controller drivers, packagin
    ```bash
    sudo apt-get install -y libudev-dev libhidapi-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
    ```
-3. Clone the repository. **Note:** ARGBfy uses Git's **SHA-256** object format (requires Git >= 2.36).
+3. On Windows, install the stable MSVC Rust toolchain and Visual Studio Build Tools. To cross-check ARM64: `rustup target add aarch64-pc-windows-msvc`.
+4. Clone the repository. **Note:** ARGBfy uses Git's **SHA-256** object format (requires Git >= 2.36).
 
 ## Quality Checks
 

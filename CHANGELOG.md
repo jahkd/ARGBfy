@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.2] - 2026-12-19
 
 ### Added
-- Fully CI-driven multi-arch release: Linux x86_64 and aarch64 (.tar.gz, .deb, .rpm, .AppImage), Windows x86_64 and aarch64 (portable .zip and Inno Setup installer), per-asset .sha256 files, and combined SHA256SUMS / SHA256SUMS.txt.
+- First fully CI-built multi-arch release, published by `.github/workflows/release.yml`.
+- Linux x86_64 and aarch64 packages: `.tar.gz`, `.deb`, `.rpm`, and `.AppImage`.
+- Windows x86_64 and aarch64 packages: portable `.zip` and Inno Setup installer (`-setup.exe`).
+- A `.sha256` file for every artifact, plus combined `SHA256SUMS` and `SHA256SUMS.txt`.
+- Updated documentation for Linux and Windows installation, cross-platform architecture, and packaging.
 
 ### Changed
-- Replaces the manually published v1.0.1 release; old releases and tags were removed.
+- Supersedes the earlier v1.0.0 and v1.0.1 releases and tags, which were removed.
+- Removed the personal About section from the top of `README.md`.
 
 ## [1.0.1] - 2026-12-19
 
