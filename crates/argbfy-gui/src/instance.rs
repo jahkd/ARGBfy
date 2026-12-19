@@ -12,6 +12,7 @@ pub enum WindowCommand {
     CheckUpdates,
 }
 
+#[cfg(any(unix, test))]
 impl WindowCommand {
     pub fn as_wire(self) -> &'static str {
         match self {
