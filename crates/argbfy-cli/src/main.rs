@@ -12,6 +12,9 @@ use argbfy_core::transport::HidApiTransport;
 use argbfy_core::updater::{check_for_updates, install_update, UpdateCheckOutcome};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(not(unix))]
+use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -790,7 +793,9 @@ fn run_daemon(
     initial_config: &AppConfig,
     startup_profile: Option<&str>,
 ) -> Result<(), String> {
+    #[cfg(unix)]
     if socket_path.exists() {
+        #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path);
     }
     let mut config = initial_config.clone();
@@ -829,7 +834,11 @@ fn run_daemon(
         }
     }
 
+    #[cfg(unix)]
     let listener = UnixListener::bind(socket_path).map_err(|e| e.to_string())?;
+    #[cfg(not(unix))]
+    let listener = TcpListener::bind(("127.0.0.1", argbfy_core::ipc::DEFAULT_TCP_PORT))
+        .map_err(|e| e.to_string())?;
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,

@@ -10,6 +10,7 @@ use argbfy_core::drivers::gigabyte::GigabyteFusionController;
 use argbfy_core::drivers::lianli::LianLiController;
 use argbfy_core::drivers::nzxt::NzxtController;
 use argbfy_core::drivers::{DriverRegistry, HidDriverPlugin};
+#[cfg(unix)]
 use argbfy_core::ipc::{send_request, DaemonRequest, DaemonResponse};
 use argbfy_core::profile::{
     save_profile_to, validate_profile_name, Profile, ProfileCategory, ProfileEffect,
@@ -19,7 +20,9 @@ use argbfy_core::updater::{
     evaluate_release, extract_and_install_binaries, sha256_hex, verify_sha256, GitHubRelease,
     ReleaseAsset, SemVer, UpdateCheckOutcome, UpdateError,
 };
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
 fn dev_info(vid: u16, pid: u16, iface: i32, usage_page: u16, usage: u16) -> HidDeviceInfo {
@@ -151,6 +154,7 @@ fn config_toml_roundtrip() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unix_socket_ipc_roundtrip() {
     let sock = std::env::temp_dir().join(format!("argbfy-ipc-test-{}.sock", std::process::id()));

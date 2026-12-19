@@ -20,7 +20,8 @@ fn main() {
     let git_full = run_cmd("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let git_short =
         run_cmd("git", &["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let build_date = run_cmd("date", &["-u", "+%Y-%m-%d"]).unwrap_or_else(|| "unknown".into());
+    let build_date =
+        run_cmd("git", &["show", "-s", "--format=%cs", "HEAD"]).unwrap_or_else(|| "unknown".into());
 
     println!("cargo:rustc-env=ARGBFY_GIT_HASH={git_full}");
     println!("cargo:rustc-env=ARGBFY_GIT_SHORT={git_short}");

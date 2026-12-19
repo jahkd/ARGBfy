@@ -1,7 +1,9 @@
-//! Embedded icon assets and PNG -> ARGB32 conversion for the tray pixmap.
+//! Embedded icon assets and PNG -> RGBA / ARGB32 decoding.
 
+#[cfg(target_os = "linux")]
 use ksni::Icon;
 
+#[cfg(target_os = "linux")]
 pub const TRAY_PNGS: &[&[u8]] = &[
     include_bytes!("../../../assets/icons/argbfy-tray-16.png"),
     include_bytes!("../../../assets/icons/argbfy-tray-22.png"),
@@ -13,6 +15,7 @@ pub const TRAY_PNGS: &[&[u8]] = &[
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/argbfy-256.png");
 
 /// Decode a PNG into the ARGB32 (network byte order) pixmap format used by StatusNotifierItem.
+#[cfg(target_os = "linux")]
 pub fn decode_argb32(png_bytes: &[u8]) -> Option<Icon> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -23,17 +26,17 @@ pub fn decode_argb32(png_bytes: &[u8]) -> Option<Icon> {
     let mut data = Vec::with_capacity((info.width * info.height * 4) as usize);
     match info.color_type {
         png::ColorType::Rgba => {
-            for p in px.chunks_exact(4) {
+            for p in px.as_chunks::<4>().0 {
                 data.extend_from_slice(&[p[3], p[0], p[1], p[2]]);
             }
         }
         png::ColorType::Rgb => {
-            for p in px.chunks_exact(3) {
+            for p in px.as_chunks::<3>().0 {
                 data.extend_from_slice(&[255, p[0], p[1], p[2]]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for p in px.chunks_exact(2) {
+            for p in px.as_chunks::<2>().0 {
                 data.extend_from_slice(&[p[1], p[0], p[0], p[0]]);
             }
         }
@@ -51,6 +54,7 @@ pub fn decode_argb32(png_bytes: &[u8]) -> Option<Icon> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub fn tray_pixmaps() -> Vec<Icon> {
     TRAY_PNGS.iter().filter_map(|p| decode_argb32(p)).collect()
 }
@@ -73,16 +77,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_icon_decodes_rgba() {
+        let (rgba, w, h) = window_icon_rgba().expect("app icon decodes");
+        assert_eq!(w, 256);
+        assert_eq!(h, 256);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tray_icons_decode_to_argb32() {
         let icons = tray_pixmaps();
         assert_eq!(icons.len(), TRAY_PNGS.len());
         for ic in icons {
             assert_eq!(ic.data.len(), (ic.width * ic.height * 4) as usize);
             assert!(
-                ic.data.chunks_exact(4).any(|p| p[0] > 0),
+                ic.data.as_chunks::<4>().0.iter().any(|p| p[0] > 0),
                 "icon has visible pixels"
             );
         }
-        assert!(window_icon_rgba().is_some());
     }
 }

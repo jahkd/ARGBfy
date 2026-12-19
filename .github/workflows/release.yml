@@ -1,13 +1,10 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v1.0.0)"
+        description: "Release tag to publish (e.g. v1.0.1)"
         required: true
         type: string
 
@@ -15,43 +12,7 @@ permissions:
   contents: write
 
 jobs:
-  build-linux-x86_64:
+  placeholder:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout SHA-256 repository
-        env:
-          MANUAL_TAG: ${{ inputs.tag }}
-        run: |
-          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git checkout "${MANUAL_TAG:-$GITHUB_SHA}"
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libudev-dev libhidapi-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test --workspace
-      - name: Package release archive
-        env:
-          MANUAL_TAG: ${{ inputs.tag }}
-        run: |
-          TAG="${MANUAL_TAG:-$GITHUB_REF_NAME}"
-          chmod +x scripts/package-release.sh
-          ./scripts/package-release.sh "${TAG#v}"
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ARGBfy ${{ inputs.tag || github.ref_name }}
-          files: |
-            dist/release/argbfy-linux-x86_64.tar.gz
-            dist/release/argbfy-linux-x86_64.tar.gz.sha256
-            dist/release/SHA256SUMS
-          generate_release_notes: true
+      - run: echo "Manual v1.0.1 release in progress"

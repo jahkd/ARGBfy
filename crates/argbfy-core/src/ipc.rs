@@ -1,11 +1,14 @@
-//! JSON-line IPC protocol over a local Unix domain socket for daemon <-> CLI/GUI communication.
+//! JSON-line IPC protocol over a local Unix domain socket (Unix) or localhost TCP (Windows)
+//! for daemon <-> CLI/GUI communication.
 
 use crate::color::{LuminosityCurve, Rgb};
 use crate::controller::DeviceSnapshot;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
+
+/// Localhost TCP port used for daemon IPC on non-Unix platforms (Windows).
+pub const DEFAULT_TCP_PORT: u16 = 47391;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -88,9 +91,23 @@ pub enum DaemonResponse {
     },
 }
 
-/// Send one request to a running daemon over a Unix domain socket.
+/// Send one request to a running daemon over Unix domain socket (Unix) or localhost TCP (Windows).
+#[cfg(unix)]
 pub fn send_request(socket_path: &Path, req: &DaemonRequest) -> std::io::Result<DaemonResponse> {
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    exchange_json_line(&mut stream, req)
+}
+
+#[cfg(not(unix))]
+pub fn send_request(_socket_path: &Path, req: &DaemonRequest) -> std::io::Result<DaemonResponse> {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", DEFAULT_TCP_PORT))?;
+    exchange_json_line(&mut stream, req)
+}
+
+fn exchange_json_line<S: std::io::Read + Write>(
+    stream: &mut S,
+    req: &DaemonRequest,
+) -> std::io::Result<DaemonResponse> {
     let line = serde_json::to_string(req)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     stream.write_all(line.as_bytes())?;
@@ -104,7 +121,7 @@ pub fn send_request(socket_path: &Path, req: &DaemonRequest) -> std::io::Result<
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Returns true when a daemon answers Ping on the socket.
+/// Returns true when a daemon answers Ping.
 pub fn daemon_available(socket_path: &Path) -> bool {
     matches!(
         send_request(socket_path, &DaemonRequest::Ping),

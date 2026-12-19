@@ -566,7 +566,7 @@ impl ArgbfyApp {
                     ui.painter().rect_stroke(
                         rect,
                         6.0,
-                        Stroke::new(1.0, Color32::from_gray(70)),
+                        Stroke::new(1.0_f32, Color32::from_gray(70)),
                         egui::StrokeKind::Inside,
                     );
                     if resp.on_hover_text(*s).clicked() {
@@ -600,15 +600,11 @@ impl ArgbfyApp {
             let mut remove: Option<usize> = None;
             let mut swap: Option<(usize, usize)> = None;
             let len = self.stops.len();
-            for i in 0..len {
+            for (i, stop) in self.stops.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("Stop {}", i + 1));
-                    ui.color_edit_button_srgba(&mut self.stops[i]);
-                    ui.label(
-                        RichText::new(rgb(self.stops[i]).to_hex())
-                            .monospace()
-                            .color(MUTED),
-                    );
+                    ui.color_edit_button_srgba(stop);
+                    ui.label(RichText::new(rgb(*stop).to_hex()).monospace().color(MUTED));
                     if ui
                         .add_enabled(i > 0, egui::Button::new("<"))
                         .on_hover_text("Move left")
@@ -1261,7 +1257,7 @@ fn profile_card(
         rect,
         10.0,
         Stroke::new(
-            if active { 2.0 } else { 1.0 },
+            if active { 2.0_f32 } else { 1.0_f32 },
             if active {
                 ACCENT
             } else {
@@ -1414,7 +1410,7 @@ fn paint_rounded_gradient(painter: &egui::Painter, rect: egui::Rect, colors: &[R
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0, Color32::from_black_alpha(120)),
+        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
         egui::StrokeKind::Inside,
     );
 }
@@ -1454,7 +1450,7 @@ fn gradient_bar(ui: &mut egui::Ui, colors: &[Rgb], height: f32) {
     ui.painter().rect_stroke(
         rect,
         4.0,
-        Stroke::new(1.0, Color32::from_gray(60)),
+        Stroke::new(1.0_f32, Color32::from_gray(60)),
         egui::StrokeKind::Inside,
     );
 }
@@ -1474,7 +1470,11 @@ fn paint_ring(p: &egui::Painter, rect: egui::Rect) {
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 6.0;
         p.circle_filled(c + egui::vec2(a.cos(), a.sin()) * radius, 3.2, *col);
     }
-    p.circle_stroke(c, radius * 0.75, Stroke::new(1.5, Color32::from_gray(200)));
+    p.circle_stroke(
+        c,
+        radius * 0.75,
+        Stroke::new(1.5_f32, Color32::from_gray(200)),
+    );
 }
 
 /// Fonts vendored in assets/fonts (DejaVu, Bitstream Vera / public-domain license).
@@ -1714,7 +1714,7 @@ impl ArgbfyApp {
                     UpdateState::Available(info) => {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(0x23, 0x26, 0x3a))
-                            .stroke(Stroke::new(1.0, ACCENT))
+                            .stroke(Stroke::new(1.0_f32, ACCENT))
                             .corner_radius(8.0)
                             .inner_margin(12.0)
                             .show(ui, |ui| {

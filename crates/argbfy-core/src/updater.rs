@@ -1,5 +1,6 @@
 //! On-demand GitHub Releases update checker and confirm-before-upgrade installer.
 //!
+//! Supports Linux (.tar.gz) and Windows (.zip) release archives.
 //! Network access happens ONLY when the user explicitly clicks "Check for Updates"
 //! in the GUI or runs "argbfy upgrade" on the CLI. ARGBfy never contacts GitHub
 //! automatically on startup.
@@ -9,9 +10,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fmt;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 use tar::Archive;
 use thiserror::Error;
@@ -41,6 +41,10 @@ pub enum UpdateError {
     InvalidChecksumFile,
     #[error("unsafe archive entry path '{0}'")]
     UnsafeArchivePath(String),
+    #[error("unsupported archive format '{0}'")]
+    UnsupportedArchive(String),
+    #[error("zip archive error: {0}")]
+    Zip(String),
     #[error("release archive did not contain expected binaries (argbfy)")]
     MissingBinaries,
     #[error("I/O error: {0}")]
@@ -167,7 +171,8 @@ pub struct UpgradeReport {
     pub notes: Vec<String>,
 }
 
-/// Select the best matching archive and optional SHA-256 checksum asset for (os, arch).
+/// Select the best matching archive (.tar.gz on Linux, .zip on Windows) and optional
+/// SHA-256 checksum asset for (os, arch).
 pub fn select_assets(
     assets: &[ReleaseAsset],
     os: &str,
@@ -176,15 +181,18 @@ pub fn select_assets(
     let target_triple = match (os, arch) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         _ => "",
     };
+    let expected_ext = if os == "windows" { ".zip" } else { ".tar.gz" };
     let short_tag = format!("{os}-{arch}");
 
     let archive = assets
         .iter()
         .find(|a| {
             let n = a.name.to_ascii_lowercase();
-            n.ends_with(".tar.gz")
+            n.ends_with(expected_ext)
                 && (n.contains(&short_tag)
                     || (!target_triple.is_empty() && n.contains(target_triple)))
         })
@@ -230,7 +238,7 @@ pub fn parse_sha256_for_asset(content: &str, asset_name: &str) -> Result<String>
         if let Some(fname) = parts.next() {
             let clean = fname
                 .trim_start_matches('*')
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(fname);
             if clean == asset_name {
@@ -353,6 +361,45 @@ fn download_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn ensure_safe_archive_path(path: &Path) -> Result<()> {
+    for comp in path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(UpdateError::UnsafeArchivePath(path.display().to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn is_expected_binary(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "argbfy" | "argbfy-gui" | "argbfy.exe" | "argbfy-gui.exe"
+    )
+}
+
+fn write_binary_atomically(dest_dir: &Path, file_name: &str, data: &[u8]) -> Result<PathBuf> {
+    let tmp_path = dest_dir.join(format!(".{file_name}.new.{}", std::process::id()));
+    let final_path = dest_dir.join(file_name);
+    std::fs::write(&tmp_path, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // On Windows, renaming over an existing file may fail if the target exists.
+    #[cfg(windows)]
+    if final_path.exists() {
+        let backup = dest_dir.join(format!(".{file_name}.old.{}", std::process::id()));
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&final_path, &backup);
+    }
+    std::fs::rename(&tmp_path, &final_path)?;
+    Ok(final_path)
+}
+
 /// Safely extract argbfy and argbfy-gui binaries from a .tar.gz archive into dest_dir,
 /// atomically replacing existing binaries via temp-file + rename.
 pub fn extract_and_install_binaries(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -364,58 +411,91 @@ pub fn extract_and_install_binaries(tar_gz_bytes: &[u8], dest_dir: &Path) -> Res
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
-
-        for comp in path.components() {
-            if matches!(
-                comp,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            ) {
-                return Err(UpdateError::UnsafeArchivePath(path.display().to_string()));
-            }
-        }
+        ensure_safe_archive_path(&path)?;
 
         if !entry.header().entry_type().is_file() {
             continue;
         }
         let file_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) if n == "argbfy" || n == "argbfy-gui" => n.to_string(),
+            Some(n) if is_expected_binary(n) => n.to_string(),
             _ => continue,
         };
 
-        let tmp_path = dest_dir.join(format!(".{file_name}.new.{}", std::process::id()));
-        let final_path = dest_dir.join(&file_name);
-
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
-        std::fs::write(&tmp_path, &data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::rename(&tmp_path, &final_path)?;
-        installed.push(final_path);
+        installed.push(write_binary_atomically(dest_dir, &file_name, &data)?);
     }
 
-    if !installed
-        .iter()
-        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("argbfy"))
-    {
+    if !installed.iter().any(|p| {
+        matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("argbfy" | "argbfy.exe")
+        )
+    }) {
         return Err(UpdateError::MissingBinaries);
     }
     Ok(installed)
 }
 
-/// Default install directory (~/.local/bin).
-pub fn default_install_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("bin")
+/// Safely extract argbfy.exe and argbfy-gui.exe binaries from a .zip archive into dest_dir.
+pub fn extract_and_install_zip_binaries(zip_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dest_dir)?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| UpdateError::Zip(e.to_string()))?;
+    let mut installed = Vec::new();
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| UpdateError::Zip(e.to_string()))?;
+        let raw_name = entry.name().to_string();
+        let path = Path::new(&raw_name);
+        ensure_safe_archive_path(path)?;
+
+        if entry.is_dir() {
+            continue;
+        }
+        let file_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) if is_expected_binary(n) => n.to_string(),
+            _ => continue,
+        };
+
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        installed.push(write_binary_atomically(dest_dir, &file_name, &data)?);
+    }
+
+    if !installed.iter().any(|p| {
+        matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("argbfy" | "argbfy.exe")
+        )
+    }) {
+        return Err(UpdateError::MissingBinaries);
+    }
+    Ok(installed)
 }
 
-/// Download, verify (if checksum asset present), atomically install into ~/.local/bin,
-/// and restart argbfy.service when active.
+/// Default install directory (~/.local/bin on Unix, %LOCALAPPDATA%\ARGBfy\bin on Windows).
+pub fn default_install_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ARGBfy")
+            .join("bin")
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local")
+            .join("bin")
+    }
+}
+
+/// Download, verify (if checksum asset present), atomically install into default_install_dir,
+/// and restart argbfy.service when active on Linux.
 pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     let asset = info
         .archive_asset
@@ -440,7 +520,14 @@ pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     }
 
     let install_dir = default_install_dir();
-    let installed_binaries = extract_and_install_binaries(&archive_bytes, &install_dir)?;
+    let lower = asset.name.to_ascii_lowercase();
+    let installed_binaries = if lower.ends_with(".tar.gz") {
+        extract_and_install_binaries(&archive_bytes, &install_dir)?
+    } else if lower.ends_with(".zip") {
+        extract_and_install_zip_binaries(&archive_bytes, &install_dir)?
+    } else {
+        return Err(UpdateError::UnsupportedArchive(asset.name.clone()));
+    };
 
     let service_restarted = restart_user_service();
     if service_restarted {
@@ -456,7 +543,9 @@ pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     })
 }
 
+#[cfg(unix)]
 fn restart_user_service() -> bool {
+    use std::process::Command;
     let is_active = Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "argbfy.service"])
         .status()
@@ -472,11 +561,17 @@ fn restart_user_service() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(unix))]
+fn restart_user_service() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use std::io::Write;
 
     #[test]
     fn semver_parsing_and_ordering() {
@@ -499,39 +594,58 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_release_and_selects_assets() {
+    fn evaluates_release_and_selects_linux_and_windows_assets() {
         let release = GitHubRelease {
-            tag_name: "v0.2.0".into(),
-            name: "ARGBfy v0.2.0".into(),
+            tag_name: "v1.0.1".into(),
+            name: "ARGBfy v1.0.1".into(),
             body: "Changelog".into(),
-            html_url: "https://github.com/jahkd/ARGBfy/releases/tag/v0.2.0".into(),
+            html_url: "https://github.com/jahkd/ARGBfy/releases/tag/v1.0.1".into(),
             assets: vec![
                 ReleaseAsset {
                     name: "argbfy-linux-x86_64.tar.gz".into(),
-                    browser_download_url: "https://example.invalid/a.tar.gz".into(),
+                    browser_download_url: "https://example.invalid/linux-x64.tar.gz".into(),
                     size: 1234,
                 },
                 ReleaseAsset {
-                    name: "SHA256SUMS".into(),
-                    browser_download_url: "https://example.invalid/SHA256SUMS".into(),
-                    size: 100,
+                    name: "argbfy-linux-aarch64.tar.gz".into(),
+                    browser_download_url: "https://example.invalid/linux-arm64.tar.gz".into(),
+                    size: 1234,
+                },
+                ReleaseAsset {
+                    name: "argbfy-windows-x86_64.zip".into(),
+                    browser_download_url: "https://example.invalid/win-x64.zip".into(),
+                    size: 2345,
+                },
+                ReleaseAsset {
+                    name: "argbfy-windows-aarch64.zip".into(),
+                    browser_download_url: "https://example.invalid/win-arm64.zip".into(),
+                    size: 2345,
+                },
+                ReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                    size: 200,
                 },
             ],
         };
-        let cur = SemVer::parse("0.1.0").unwrap();
-        match evaluate_release(&cur, release.clone(), "linux", "x86_64").unwrap() {
-            UpdateCheckOutcome::UpdateAvailable(info) => {
-                assert_eq!(info.latest_version.to_string(), "0.2.0");
-                assert_eq!(
-                    info.archive_asset.as_ref().unwrap().name,
-                    "argbfy-linux-x86_64.tar.gz"
-                );
-                assert_eq!(info.checksum_asset.as_ref().unwrap().name, "SHA256SUMS");
+        let cur = SemVer::parse("1.0.0").unwrap();
+
+        for (os, arch, expected_name) in [
+            ("linux", "x86_64", "argbfy-linux-x86_64.tar.gz"),
+            ("linux", "aarch64", "argbfy-linux-aarch64.tar.gz"),
+            ("windows", "x86_64", "argbfy-windows-x86_64.zip"),
+            ("windows", "aarch64", "argbfy-windows-aarch64.zip"),
+        ] {
+            match evaluate_release(&cur, release.clone(), os, arch).unwrap() {
+                UpdateCheckOutcome::UpdateAvailable(info) => {
+                    assert_eq!(info.archive_asset.as_ref().unwrap().name, expected_name);
+                    assert_eq!(info.checksum_asset.as_ref().unwrap().name, "SHA256SUMS.txt");
+                }
+                other => panic!("expected update for {os}-{arch}, got {other:?}"),
             }
-            other => panic!("expected update available, got {other:?}"),
         }
 
-        let same = SemVer::parse("0.2.0").unwrap();
+        let same = SemVer::parse("1.0.1").unwrap();
         assert!(matches!(
             evaluate_release(&same, release, "linux", "x86_64").unwrap(),
             UpdateCheckOutcome::UpToDate { .. }
@@ -553,12 +667,12 @@ mod tests {
     }
 
     #[test]
-    fn extracts_binaries_safely_and_atomically() {
+    fn extracts_linux_tar_and_windows_zip_binaries_safely() {
+        // 1. Linux .tar.gz
         let mut tar_buf = Vec::new();
         {
             let enc = GzEncoder::new(&mut tar_buf, Compression::default());
             let mut builder = tar::Builder::new(enc);
-
             for (name, body) in [
                 ("argbfy", b"#!/bin/sh\necho cli\n".as_slice()),
                 ("argbfy-gui", b"#!/bin/sh\necho gui\n".as_slice()),
@@ -571,13 +685,36 @@ mod tests {
             }
             builder.into_inner().unwrap().finish().unwrap();
         }
-
-        let dir = std::env::temp_dir().join(format!("argbfy-updater-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let installed = extract_and_install_binaries(&tar_buf, &dir).unwrap();
+        let dir_tar =
+            std::env::temp_dir().join(format!("argbfy-updater-tar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_tar);
+        let installed = extract_and_install_binaries(&tar_buf, &dir_tar).unwrap();
         assert_eq!(installed.len(), 2);
-        assert!(dir.join("argbfy").is_file());
-        assert!(dir.join("argbfy-gui").is_file());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dir_tar.join("argbfy").is_file());
+        assert!(dir_tar.join("argbfy-gui").is_file());
+        let _ = std::fs::remove_dir_all(&dir_tar);
+
+        // 2. Windows .zip
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("argbfy-windows-x86_64/argbfy.exe", opts)
+                .unwrap();
+            zw.write_all(b"MZ-cli").unwrap();
+            zw.start_file("argbfy-windows-x86_64/argbfy-gui.exe", opts)
+                .unwrap();
+            zw.write_all(b"MZ-gui").unwrap();
+            zw.finish().unwrap();
+        }
+        let dir_zip =
+            std::env::temp_dir().join(format!("argbfy-updater-zip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_zip);
+        let installed_zip =
+            extract_and_install_zip_binaries(&zip_buf.into_inner(), &dir_zip).unwrap();
+        assert_eq!(installed_zip.len(), 2);
+        assert!(dir_zip.join("argbfy.exe").is_file());
+        assert!(dir_zip.join("argbfy-gui.exe").is_file());
+        let _ = std::fs::remove_dir_all(&dir_zip);
     }
 }

@@ -1,12 +1,14 @@
-//! ARGBfy desktop utility and GNOME top-bar status icon.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+//! ARGBfy desktop utility and Linux GNOME top-bar status icon.
 //!
-//! - argbfy-gui --minimized : lightweight tray loop (no window / GPU)
+//! - argbfy-gui --minimized : lightweight tray loop on Linux (no window / GPU)
 //! - argbfy-gui [--window]  : open or focus the desktop window (single instance)
-//!   and make sure the tray icon is running.
+//!   and make sure the tray icon is running on Linux.
 
 mod backend;
 mod icons;
 mod instance;
+#[cfg(target_os = "linux")]
 mod tray;
 mod ui;
 
@@ -14,7 +16,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "ARGBfy desktop utility\n\nUsage: argbfy-gui [--minimized | --window]\n\n  --minimized   run only the top-bar status icon\n  --window      open the desktop window (default) and keep the tray icon running"
+            "ARGBfy desktop utility\n\nUsage: argbfy-gui [--minimized | --window]\n\n  --minimized   run only the top-bar status icon (Linux)\n  --window      open the desktop window (default)"
         );
         return;
     }
@@ -22,16 +24,20 @@ fn main() {
         println!("argbfy-gui {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
-    if minimized {
-        if let Err(e) = tray::run_tray() {
-            eprintln!("argbfy-gui: {e}");
-            std::process::exit(1);
+
+    #[cfg(target_os = "linux")]
+    {
+        let minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
+        if minimized {
+            if let Err(e) = tray::run_tray() {
+                eprintln!("argbfy-gui: {e}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        instance::ensure_tray_running();
     }
 
-    instance::ensure_tray_running();
     let Some(raise_rx) = instance::claim_window() else {
         // Another window is running and has been asked to raise itself.
         return;
