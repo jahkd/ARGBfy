@@ -1033,6 +1033,21 @@ fn run_daemon(
     }
     let shared_ctrls: SharedControllers = Arc::new(Mutex::new(detect_direct(&config)?));
     let mut animator = SoftwareAnimator::new();
+    if config.openrgb_sdk_server {
+        match argbfy_core::openrgb_sdk::spawn_sdk_server(
+            config.openrgb_sdk_port,
+            shared_ctrls.clone(),
+        ) {
+            Ok(_) => println!(
+                "[daemon] OpenRGB SDK server listening on 127.0.0.1:{}",
+                config.openrgb_sdk_port
+            ),
+            Err(e) => eprintln!(
+                "[daemon] OpenRGB SDK server failed on port {}: {e}",
+                config.openrgb_sdk_port
+            ),
+        }
+    }
     println!(
         "argbfy daemon starting on {} ({} controller(s) detected)",
         socket_path.display(),

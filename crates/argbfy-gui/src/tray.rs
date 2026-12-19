@@ -240,6 +240,13 @@ impl Tray for ArgbfyTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "Check for Updates".into(),
+                icon_name: "system-software-update".into(),
+                activate: Box::new(|_: &mut Self| instance::open_check_updates()),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Quit".into(),
@@ -333,5 +340,23 @@ mod tests {
         assert_eq!(label, "Custom");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "My Desk");
+    }
+
+    #[test]
+    fn tray_menu_includes_check_for_updates_item() {
+        let tray = ArgbfyTray {
+            backend: Backend::new(),
+            profiles: builtin_profiles(),
+            active_profile: None,
+            luminosity: 100,
+            daemon: false,
+            devices: 0,
+        };
+        let items = tray.menu();
+        let has_check_updates = items.iter().any(|item| match item {
+            MenuItem::Standard(std_item) => std_item.label == "Check for Updates",
+            _ => false,
+        });
+        assert!(has_check_updates, "expected Check for Updates in tray menu");
     }
 }

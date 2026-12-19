@@ -38,11 +38,17 @@ fn main() {
         instance::ensure_tray_running();
     }
 
-    let Some(raise_rx) = instance::claim_window() else {
-        // Another window is running and has been asked to raise itself.
+    let check_updates = args.iter().any(|a| a == "--check-updates");
+    let initial_cmd = if check_updates {
+        instance::WindowCommand::CheckUpdates
+    } else {
+        instance::WindowCommand::Raise
+    };
+    let Some(cmd_rx) = instance::claim_window(initial_cmd) else {
+        // Another window is running and has been asked to raise/check updates.
         return;
     };
-    let result = ui::run_window(raise_rx);
+    let result = ui::run_window(cmd_rx, check_updates);
     instance::cleanup_window_socket();
     if let Err(e) = result {
         eprintln!("argbfy-gui: {e}");

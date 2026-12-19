@@ -269,8 +269,8 @@ fn verified_vid_pid_fixes_and_no_duplicates() {
     let descs = reg.descriptors();
     assert_eq!(
         descs.len(),
-        27,
-        "expected 27 built-in drivers across 5 transports"
+        50,
+        "expected 50 built-in drivers across 7 transports"
     );
 
     let all: Vec<_> = descs.iter().flat_map(|d| d.devices.iter()).collect();
@@ -437,5 +437,61 @@ fn luminosity_scaling_across_all_new_transports() {
             let count = ctrl.zones()[0].leds_count;
             ctrl.set_zone_leds(0, &vec![scaled; count]).unwrap();
         }
+    }
+}
+
+#[test]
+fn tcp_sysfs_and_openrgb_bridge_detect_cleanly() {
+    use argbfy_core::config::{AppConfig, HaMqttEndpoint, KasaEndpoint, YeelightEndpoint};
+    use argbfy_core::transport::{
+        MockHidTransport, MockHttpTransport, MockSerialTransport, MockSmbusTransport,
+        MockSysfsTransport, MockTcpStream, MockTcpTransport, MockUdpTransport, SysfsLedDevice,
+    };
+    use std::sync::Arc;
+
+    let reg = DriverRegistry::new();
+    let hid = MockHidTransport::new();
+    let http = Arc::new(MockHttpTransport::new());
+    let udp = Arc::new(MockUdpTransport::new());
+    let tcp = Arc::new(MockTcpTransport::new());
+    tcp.add_endpoint("10.0.0.10:55443", MockTcpStream::new());
+    tcp.add_endpoint("10.0.0.11:9999", MockTcpStream::new());
+    tcp.add_endpoint("10.0.0.12:1883", MockTcpStream::new());
+    let serial = MockSerialTransport::new();
+    let sysfs = Arc::new(MockSysfsTransport::new());
+    sysfs.add_device(SysfsLedDevice {
+        name: "thinkpad::kbd_rgb".into(),
+        path: "/sys/class/leds/thinkpad::kbd_rgb".into(),
+        max_brightness: 255,
+        multi_index: vec!["red".into(), "green".into(), "blue".into()],
+    });
+    let smbus = MockSmbusTransport::new();
+
+    let mut cfg = AppConfig::default();
+    cfg.yeelight_endpoints.push(YeelightEndpoint {
+        host: "10.0.0.10".into(),
+        port: 55443,
+        name: "Yeelight Desk".into(),
+    });
+    cfg.kasa_endpoints.push(KasaEndpoint {
+        host: "10.0.0.11".into(),
+        port: 9999,
+        name: "Kasa Lamp".into(),
+    });
+    cfg.ha_mqtt_endpoints.push(HaMqttEndpoint {
+        host: "10.0.0.12".into(),
+        port: 1883,
+        username: String::new(),
+        password: String::new(),
+        command_topic: "homeassistant/light/room/set".into(),
+        name: "HA Matter Bulb".into(),
+    });
+
+    let mut ctrls =
+        reg.detect_with_all_transports(&hid, http, udp, tcp, &serial, sysfs, &smbus, &cfg);
+    assert_eq!(ctrls.len(), 4);
+    for c in &mut ctrls {
+        c.set_all_leds(&[argbfy_core::color::Rgb::new(0x10, 0x40, 0x80)])
+            .unwrap();
     }
 }

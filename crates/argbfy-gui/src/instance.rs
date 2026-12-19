@@ -5,6 +5,30 @@
 
 use std::sync::mpsc::{channel, Receiver};
 
+/// Commands sent from the tray or a secondary launch to the running GUI window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCommand {
+    Raise,
+    CheckUpdates,
+}
+
+impl WindowCommand {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Raise => "raise",
+            Self::CheckUpdates => "check-updates",
+        }
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        match line.trim() {
+            "raise" => Some(Self::Raise),
+            "check-updates" => Some(Self::CheckUpdates),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
@@ -61,11 +85,23 @@ mod unix_impl {
 
     pub fn open_or_focus_window() {
         let sock = window_socket();
-        if send(&sock, "raise") {
+        if send(&sock, WindowCommand::Raise.as_wire()) {
             return;
         }
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg("--window").spawn();
+        }
+    }
+
+    pub fn open_check_updates() {
+        let sock = window_socket();
+        if send(&sock, WindowCommand::CheckUpdates.as_wire()) {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .args(["--window", "--check-updates"])
+                .spawn();
         }
     }
 
@@ -77,9 +113,9 @@ mod unix_impl {
         bind(&sock)
     }
 
-    pub fn claim_window() -> Option<Receiver<()>> {
+    pub fn claim_window(initial: WindowCommand) -> Option<Receiver<WindowCommand>> {
         let sock = window_socket();
-        if send(&sock, "raise") {
+        if send(&sock, initial.as_wire()) {
             return None;
         }
         let listener = bind(&sock)?;
@@ -89,8 +125,10 @@ mod unix_impl {
                 let mut line = String::new();
                 let mut reader = BufReader::new(&stream);
                 let _ = reader.read_line(&mut line);
-                if line.trim() == "raise" && tx.send(()).is_err() {
-                    break;
+                if let Some(cmd) = WindowCommand::parse(&line) {
+                    if tx.send(cmd).is_err() {
+                        break;
+                    }
                 }
             }
         });
@@ -120,10 +158,33 @@ mod unix_impl {
 pub use unix_impl::*;
 
 #[cfg(not(unix))]
-pub fn claim_window() -> Option<Receiver<()>> {
+pub fn claim_window(_initial: WindowCommand) -> Option<Receiver<WindowCommand>> {
     let (_tx, rx) = channel();
     Some(rx)
 }
 
 #[cfg(not(unix))]
 pub fn cleanup_window_socket() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_command_wire_roundtrip() {
+        assert_eq!(WindowCommand::parse("raise"), Some(WindowCommand::Raise));
+        assert_eq!(
+            WindowCommand::parse("check-updates\n"),
+            Some(WindowCommand::CheckUpdates)
+        );
+        assert_eq!(
+            WindowCommand::parse(WindowCommand::Raise.as_wire()),
+            Some(WindowCommand::Raise)
+        );
+        assert_eq!(
+            WindowCommand::parse(WindowCommand::CheckUpdates.as_wire()),
+            Some(WindowCommand::CheckUpdates)
+        );
+        assert_eq!(WindowCommand::parse("unknown"), None);
+    }
+}

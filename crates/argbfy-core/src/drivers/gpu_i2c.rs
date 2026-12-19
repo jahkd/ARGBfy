@@ -509,3 +509,575 @@ mod tests {
         }));
     }
 }
+
+// ============================================================================
+// EVGA Ampere/Turing GPU I2C (subvendor 0x3842)
+// ============================================================================
+
+const SUBVENDOR_EVGA: u16 = 0x3842;
+const SUBVENDOR_SAPPHIRE: u16 = 0x1DA2;
+const SUBVENDOR_PALIT: u16 = 0x1569;
+const SUBVENDOR_GAINWARD: u16 = 0x10B0;
+const SUBVENDOR_ZOTAC: u16 = 0x19DA;
+
+pub fn descriptor_evga_gpu() -> DriverDescriptor {
+    DriverDescriptor {
+        id: "evga-gpu-i2c",
+        vendor: "EVGA",
+        protocol: "GPU I2C EVGA v3 (subvendor 0x3842, opt-in)",
+        devices: Vec::new(),
+    }
+}
+
+pub fn descriptor_sapphire_gpu() -> DriverDescriptor {
+    DriverDescriptor {
+        id: "sapphire-gpu-i2c",
+        vendor: "Sapphire",
+        protocol: "GPU I2C Nitro Glow V3 (subvendor 0x1DA2, opt-in)",
+        devices: Vec::new(),
+    }
+}
+
+pub fn descriptor_palit_gpu() -> DriverDescriptor {
+    DriverDescriptor {
+        id: "palit-gpu-i2c",
+        vendor: "Palit / Gainward",
+        protocol: "GPU I2C Palit/Gainward (0x1569/0x10B0, opt-in)",
+        devices: Vec::new(),
+    }
+}
+
+pub fn descriptor_zotac_gpu() -> DriverDescriptor {
+    DriverDescriptor {
+        id: "zotac-gpu-i2c",
+        vendor: "Zotac",
+        protocol: "GPU I2C Zotac Spectra (subvendor 0x19DA, opt-in)",
+        devices: Vec::new(),
+    }
+}
+
+pub fn probe_evga_gpu(bus: &mut dyn SmbusBus) -> Option<u8> {
+    if !is_gpu_bus(bus.info()) || bus.info().pci_subvendor != SUBVENDOR_EVGA {
+        return None;
+    }
+    for addr in [0x2Du8, 0x49] {
+        if let Ok(fw) = bus.read_byte_data(addr, 0xB1) {
+            if fw != 0 && fw != 0xFF {
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
+pub struct EvgaGpuI2cController {
+    bus: Box<dyn SmbusBus>,
+    addr: u8,
+    info: DeviceInfo,
+    zones: Vec<Zone>,
+    modes: Vec<Mode>,
+    active_mode: usize,
+}
+
+impl EvgaGpuI2cController {
+    pub fn new(bus: Box<dyn SmbusBus>, addr: u8) -> Self {
+        let bus_id = bus.info().bus_id;
+        let subdev = bus.info().pci_subdevice;
+        Self {
+            bus,
+            addr,
+            info: DeviceInfo {
+                driver: "evga-gpu-i2c".into(),
+                vendor: "EVGA".into(),
+                name: format!("EVGA GPU (i2c-{bus_id}:0x{addr:02X})"),
+                description: format!("EVGA GPU I2C on /dev/i2c-{bus_id} addr 0x{addr:02X}"),
+                device_type: DeviceType::Gpu,
+                vendor_id: SUBVENDOR_EVGA,
+                product_id: subdev,
+                firmware: String::new(),
+                serial: String::new(),
+                location: format!("/dev/i2c-{bus_id}:0x{addr:02x}"),
+            },
+            zones: vec![Zone {
+                name: "GPU".into(),
+                zone_type: ZoneType::Single,
+                leds_count: 1,
+                leds_min: 1,
+                leds_max: 1,
+            }],
+            modes: vec![Mode::direct(0x01)],
+            active_mode: 0,
+        }
+    }
+
+    fn write_rgb(&mut self, c: Rgb) -> Result<()> {
+        self.bus.write_byte_data(self.addr, 0xC0, 0x01)?; // Static mode
+        self.bus
+            .write_i2c_block_data(self.addr, 0xC1, &[0xFF, c.r, c.g, c.b])?;
+        Ok(())
+    }
+}
+
+impl RgbController for EvgaGpuI2cController {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+    fn modes(&self) -> &[Mode] {
+        &self.modes
+    }
+    fn active_mode(&self) -> usize {
+        self.active_mode
+    }
+    fn resize_zone(&mut self, _z: usize, size: usize) -> Result<()> {
+        Err(ControllerError::InvalidZoneSize {
+            zone: "GPU".into(),
+            size,
+            min: 1,
+            max: 1,
+        })
+    }
+    fn set_mode(&mut self, mode_idx: usize, color: Option<Rgb>, _b: Option<u8>) -> Result<()> {
+        if mode_idx >= self.modes.len() {
+            return Err(ControllerError::UnsupportedMode(
+                mode_idx.to_string(),
+                self.info.name.clone(),
+            ));
+        }
+        self.active_mode = mode_idx;
+        if let Some(c) = color {
+            return self.write_rgb(c);
+        }
+        Ok(())
+    }
+    fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
+        if zone_idx != 0 {
+            return Err(ControllerError::InvalidZone(zone_idx, 1));
+        }
+        self.write_rgb(colors.first().copied().unwrap_or(Rgb::BLACK))
+    }
+}
+
+// ============================================================================
+// Sapphire Nitro Glow V3 GPU I2C (subvendor 0x1DA2, addr 0x55)
+// ============================================================================
+
+pub fn probe_sapphire_gpu(bus: &mut dyn SmbusBus) -> Option<u8> {
+    if !is_gpu_bus(bus.info()) || bus.info().pci_subvendor != SUBVENDOR_SAPPHIRE {
+        return None;
+    }
+    if bus.read_byte_data(0x55, 0x10).is_ok() {
+        return Some(0x55);
+    }
+    None
+}
+
+pub struct SapphireGpuI2cController {
+    bus: Box<dyn SmbusBus>,
+    addr: u8,
+    info: DeviceInfo,
+    zones: Vec<Zone>,
+    modes: Vec<Mode>,
+    active_mode: usize,
+}
+
+impl SapphireGpuI2cController {
+    pub fn new(bus: Box<dyn SmbusBus>, addr: u8) -> Self {
+        let bus_id = bus.info().bus_id;
+        let subdev = bus.info().pci_subdevice;
+        Self {
+            bus,
+            addr,
+            info: DeviceInfo {
+                driver: "sapphire-gpu-i2c".into(),
+                vendor: "Sapphire".into(),
+                name: format!("Sapphire Nitro Glow V3 (i2c-{bus_id}:0x{addr:02X})"),
+                description: format!(
+                    "Sapphire Nitro Glow V3 on /dev/i2c-{bus_id} addr 0x{addr:02X}"
+                ),
+                device_type: DeviceType::Gpu,
+                vendor_id: SUBVENDOR_SAPPHIRE,
+                product_id: subdev,
+                firmware: String::new(),
+                serial: String::new(),
+                location: format!("/dev/i2c-{bus_id}:0x{addr:02x}"),
+            },
+            zones: vec![Zone {
+                name: "GPU".into(),
+                zone_type: ZoneType::Single,
+                leds_count: 1,
+                leds_min: 1,
+                leds_max: 1,
+            }],
+            modes: vec![Mode::direct(0x06)],
+            active_mode: 0,
+        }
+    }
+
+    fn write_rgb(&mut self, c: Rgb) -> Result<()> {
+        self.bus.write_byte_data(self.addr, 0x10, 0x06)?; // Custom static mode
+        self.bus.write_byte_data(self.addr, 0x1A, c.r)?;
+        self.bus.write_byte_data(self.addr, 0x1B, c.g)?;
+        self.bus.write_byte_data(self.addr, 0x1C, c.b)?;
+        self.bus.write_byte_data(self.addr, 0x3E, 0xFF)?; // Brightness
+        Ok(())
+    }
+}
+
+impl RgbController for SapphireGpuI2cController {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+    fn modes(&self) -> &[Mode] {
+        &self.modes
+    }
+    fn active_mode(&self) -> usize {
+        self.active_mode
+    }
+    fn resize_zone(&mut self, _z: usize, size: usize) -> Result<()> {
+        Err(ControllerError::InvalidZoneSize {
+            zone: "GPU".into(),
+            size,
+            min: 1,
+            max: 1,
+        })
+    }
+    fn set_mode(&mut self, mode_idx: usize, color: Option<Rgb>, _b: Option<u8>) -> Result<()> {
+        if mode_idx >= self.modes.len() {
+            return Err(ControllerError::UnsupportedMode(
+                mode_idx.to_string(),
+                self.info.name.clone(),
+            ));
+        }
+        self.active_mode = mode_idx;
+        if let Some(c) = color {
+            return self.write_rgb(c);
+        }
+        Ok(())
+    }
+    fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
+        if zone_idx != 0 {
+            return Err(ControllerError::InvalidZone(zone_idx, 1));
+        }
+        self.write_rgb(colors.first().copied().unwrap_or(Rgb::BLACK))
+    }
+}
+
+// ============================================================================
+// Palit / Gainward GPU I2C (subvendor 0x1569 / 0x10B0, addr 0x08, reg 0x03)
+// ============================================================================
+
+pub fn probe_palit_gpu(bus: &mut dyn SmbusBus) -> Option<u8> {
+    if !is_gpu_bus(bus.info())
+        || !matches!(
+            bus.info().pci_subvendor,
+            SUBVENDOR_PALIT | SUBVENDOR_GAINWARD
+        )
+    {
+        return None;
+    }
+    if bus.read_byte_data(0x08, 0x03).is_ok() {
+        return Some(0x08);
+    }
+    None
+}
+
+pub struct PalitGpuI2cController {
+    bus: Box<dyn SmbusBus>,
+    addr: u8,
+    info: DeviceInfo,
+    zones: Vec<Zone>,
+    modes: Vec<Mode>,
+    active_mode: usize,
+}
+
+impl PalitGpuI2cController {
+    pub fn new(bus: Box<dyn SmbusBus>, addr: u8) -> Self {
+        let bus_id = bus.info().bus_id;
+        let subven = bus.info().pci_subvendor;
+        let subdev = bus.info().pci_subdevice;
+        let vendor = if subven == SUBVENDOR_GAINWARD {
+            "Gainward"
+        } else {
+            "Palit"
+        };
+        Self {
+            bus,
+            addr,
+            info: DeviceInfo {
+                driver: "palit-gpu-i2c".into(),
+                vendor: vendor.into(),
+                name: format!("{vendor} GPU (i2c-{bus_id}:0x{addr:02X})"),
+                description: format!("{vendor} GPU I2C on /dev/i2c-{bus_id} addr 0x{addr:02X}"),
+                device_type: DeviceType::Gpu,
+                vendor_id: subven,
+                product_id: subdev,
+                firmware: String::new(),
+                serial: String::new(),
+                location: format!("/dev/i2c-{bus_id}:0x{addr:02x}"),
+            },
+            zones: vec![Zone {
+                name: "GPU".into(),
+                zone_type: ZoneType::Single,
+                leds_count: 1,
+                leds_min: 1,
+                leds_max: 1,
+            }],
+            modes: vec![Mode::direct(0)],
+            active_mode: 0,
+        }
+    }
+
+    fn write_rgb(&mut self, c: Rgb) -> Result<()> {
+        self.bus
+            .write_i2c_block_data(self.addr, 0x03, &[c.r, c.g, c.b])?;
+        Ok(())
+    }
+}
+
+impl RgbController for PalitGpuI2cController {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+    fn modes(&self) -> &[Mode] {
+        &self.modes
+    }
+    fn active_mode(&self) -> usize {
+        self.active_mode
+    }
+    fn resize_zone(&mut self, _z: usize, size: usize) -> Result<()> {
+        Err(ControllerError::InvalidZoneSize {
+            zone: "GPU".into(),
+            size,
+            min: 1,
+            max: 1,
+        })
+    }
+    fn set_mode(&mut self, mode_idx: usize, color: Option<Rgb>, _b: Option<u8>) -> Result<()> {
+        if mode_idx >= self.modes.len() {
+            return Err(ControllerError::UnsupportedMode(
+                mode_idx.to_string(),
+                self.info.name.clone(),
+            ));
+        }
+        self.active_mode = mode_idx;
+        if let Some(c) = color {
+            return self.write_rgb(c);
+        }
+        Ok(())
+    }
+    fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
+        if zone_idx != 0 {
+            return Err(ControllerError::InvalidZone(zone_idx, 1));
+        }
+        self.write_rgb(colors.first().copied().unwrap_or(Rgb::BLACK))
+    }
+}
+
+// ============================================================================
+// Zotac Turing/V2 Spectra GPU I2C (subvendor 0x19DA, addr 0x49, reg 0xA0)
+// ============================================================================
+
+pub fn probe_zotac_gpu(bus: &mut dyn SmbusBus) -> Option<u8> {
+    if !is_gpu_bus(bus.info()) || bus.info().pci_subvendor != SUBVENDOR_ZOTAC {
+        return None;
+    }
+    if bus.read_byte_data(0x49, 0xA0).is_ok() {
+        return Some(0x49);
+    }
+    None
+}
+
+pub struct ZotacGpuI2cController {
+    bus: Box<dyn SmbusBus>,
+    addr: u8,
+    info: DeviceInfo,
+    zones: Vec<Zone>,
+    modes: Vec<Mode>,
+    active_mode: usize,
+}
+
+impl ZotacGpuI2cController {
+    pub fn new(bus: Box<dyn SmbusBus>, addr: u8) -> Self {
+        let bus_id = bus.info().bus_id;
+        let subdev = bus.info().pci_subdevice;
+        Self {
+            bus,
+            addr,
+            info: DeviceInfo {
+                driver: "zotac-gpu-i2c".into(),
+                vendor: "Zotac".into(),
+                name: format!("Zotac Spectra GPU (i2c-{bus_id}:0x{addr:02X})"),
+                description: format!("Zotac GPU I2C on /dev/i2c-{bus_id} addr 0x{addr:02X}"),
+                device_type: DeviceType::Gpu,
+                vendor_id: SUBVENDOR_ZOTAC,
+                product_id: subdev,
+                firmware: String::new(),
+                serial: String::new(),
+                location: format!("/dev/i2c-{bus_id}:0x{addr:02x}"),
+            },
+            zones: vec![Zone {
+                name: "GPU".into(),
+                zone_type: ZoneType::Single,
+                leds_count: 1,
+                leds_min: 1,
+                leds_max: 1,
+            }],
+            modes: vec![Mode::direct(0)],
+            active_mode: 0,
+        }
+    }
+
+    fn write_rgb(&mut self, c: Rgb) -> Result<()> {
+        // Zotac Turing/V2 register 0xA0: [0x00=static, r, g, b, speed=0x04]
+        self.bus
+            .write_i2c_block_data(self.addr, 0xA0, &[0x00, c.r, c.g, c.b, 0x04])?;
+        Ok(())
+    }
+}
+
+impl RgbController for ZotacGpuI2cController {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn zones(&self) -> &[Zone] {
+        &self.zones
+    }
+    fn modes(&self) -> &[Mode] {
+        &self.modes
+    }
+    fn active_mode(&self) -> usize {
+        self.active_mode
+    }
+    fn resize_zone(&mut self, _z: usize, size: usize) -> Result<()> {
+        Err(ControllerError::InvalidZoneSize {
+            zone: "GPU".into(),
+            size,
+            min: 1,
+            max: 1,
+        })
+    }
+    fn set_mode(&mut self, mode_idx: usize, color: Option<Rgb>, _b: Option<u8>) -> Result<()> {
+        if mode_idx >= self.modes.len() {
+            return Err(ControllerError::UnsupportedMode(
+                mode_idx.to_string(),
+                self.info.name.clone(),
+            ));
+        }
+        self.active_mode = mode_idx;
+        if let Some(c) = color {
+            return self.write_rgb(c);
+        }
+        Ok(())
+    }
+    fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
+        if zone_idx != 0 {
+            return Err(ControllerError::InvalidZone(zone_idx, 1));
+        }
+        self.write_rgb(colors.first().copied().unwrap_or(Rgb::BLACK))
+    }
+}
+
+#[cfg(test)]
+mod extra_gpu_tests {
+    use super::*;
+    use crate::transport::{MockSmbusBus, SmbusOp};
+
+    #[test]
+    fn evga_sapphire_palit_zotac_gpu_i2c_write_expected_registers() {
+        // EVGA
+        let mut bus = MockSmbusBus::new(SmbusBusInfo {
+            bus_id: 1,
+            name: "NVIDIA i2c".into(),
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: 0x2204,
+            pci_subvendor: SUBVENDOR_EVGA,
+            pci_subdevice: 0x3897,
+        });
+        bus.set_byte(0x2D, 0xB1, 0x12);
+        let addr = probe_evga_gpu(&mut bus).unwrap();
+        assert_eq!(addr, 0x2D);
+        let mut ctrl = EvgaGpuI2cController::new(Box::new(bus.clone()), addr);
+        ctrl.set_all_leds(&[Rgb::new(10, 20, 30)]).unwrap();
+        assert!(bus.recorded_ops().contains(&SmbusOp::WriteI2cBlock {
+            addr: 0x2D,
+            reg: 0xC1,
+            data: vec![0xFF, 10, 20, 30],
+        }));
+
+        // Sapphire
+        let mut sbus = MockSmbusBus::new(SmbusBusInfo {
+            bus_id: 2,
+            name: "AMDGPU i2c".into(),
+            pci_vendor: PCI_VENDOR_AMD,
+            pci_device: 0x73BF,
+            pci_subvendor: SUBVENDOR_SAPPHIRE,
+            pci_subdevice: 0xE438,
+        });
+        sbus.set_byte(0x55, 0x10, 0x06);
+        let saddr = probe_sapphire_gpu(&mut sbus).unwrap();
+        let mut sctrl = SapphireGpuI2cController::new(Box::new(sbus.clone()), saddr);
+        sctrl.set_all_leds(&[Rgb::new(1, 2, 3)]).unwrap();
+        assert!(sbus.recorded_ops().contains(&SmbusOp::WriteByte {
+            addr: 0x55,
+            reg: 0x1A,
+            val: 1
+        }));
+        assert!(sbus.recorded_ops().contains(&SmbusOp::WriteByte {
+            addr: 0x55,
+            reg: 0x1B,
+            val: 2
+        }));
+        assert!(sbus.recorded_ops().contains(&SmbusOp::WriteByte {
+            addr: 0x55,
+            reg: 0x1C,
+            val: 3
+        }));
+
+        // Palit
+        let mut pbus = MockSmbusBus::new(SmbusBusInfo {
+            bus_id: 3,
+            name: "NVIDIA i2c".into(),
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: 0x2204,
+            pci_subvendor: SUBVENDOR_PALIT,
+            pci_subdevice: 0x1001,
+        });
+        pbus.set_byte(0x08, 0x03, 0x00);
+        let paddr = probe_palit_gpu(&mut pbus).unwrap();
+        let mut pctrl = PalitGpuI2cController::new(Box::new(pbus.clone()), paddr);
+        pctrl.set_all_leds(&[Rgb::new(9, 8, 7)]).unwrap();
+        assert!(pbus.recorded_ops().contains(&SmbusOp::WriteI2cBlock {
+            addr: 0x08,
+            reg: 0x03,
+            data: vec![9, 8, 7],
+        }));
+
+        // Zotac
+        let mut zbus = MockSmbusBus::new(SmbusBusInfo {
+            bus_id: 4,
+            name: "NVIDIA i2c".into(),
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: 0x2204,
+            pci_subvendor: SUBVENDOR_ZOTAC,
+            pci_subdevice: 0x1552,
+        });
+        zbus.set_byte(0x49, 0xA0, 0x00);
+        let zaddr = probe_zotac_gpu(&mut zbus).unwrap();
+        let mut zctrl = ZotacGpuI2cController::new(Box::new(zbus.clone()), zaddr);
+        zctrl.set_all_leds(&[Rgb::new(50, 60, 70)]).unwrap();
+        assert!(zbus.recorded_ops().contains(&SmbusOp::WriteI2cBlock {
+            addr: 0x49,
+            reg: 0xA0,
+            data: vec![0x00, 50, 60, 70, 0x04],
+        }));
+    }
+}

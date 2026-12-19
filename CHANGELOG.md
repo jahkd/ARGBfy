@@ -4,6 +4,17 @@ All notable changes to ARGBfy are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-20
+
+### Added
+- Expanded to **50 built-in drivers** and **1,219 verified USB VID:PIDs** across **7 transports** (`USB HID`, `HTTP`, `UDP`, `TCP`, `Serial`, Linux `Sysfs`, and `SMBus/I2C`):
+  - **Shared-protocol USB HID sweep (9 new drivers + expanded Razer table):** QMK/VIA/OpenRGB-QMK (`0xFF60:0x61` raw HID + 426 verified Keychron QMK IDs), Logitech G HID++ 2.0 Lightsync (`0x8070`/`0x8071`), SteelSeries HID RGB, HyperX Alloy/Pulsefire/QuadCast, Wooting V1/V2/V3 RGB565 (`0x1337`/`0xFF55`), Corsair iCUE LINK System Hub (`0xFF42`), ASRock Polychrome USB, Thermaltake Riing & EVGA USB, ASUS ROG USB peripherals, and 187 additional verified Razer Chroma peripheral IDs.
+  - **Smart lighting & Home Assistant MQTT (7 new drivers):** Philips Hue Bridge (HTTP REST CIE xy), Nanoleaf (HTTP OpenAPI), LIFX (UDP port 56700 HSBK), Yeelight (TCP port 55443 JSON-RPC), TP-Link Kasa (TCP port 9999 XOR), Elgato Key Light / Light Strip (HTTP port 9123), and pure-Rust **Home Assistant MQTT 3.1.1** (`ha_mqtt` for Matter, Thread, and Zigbee lights).
+  - **PC hardware & cross-platform SMBus:** Linux `/sys/class/leds` multicolor/RGB driver (`linux-sysfs-leds`), **ASRock Polychrome v2 SMBus**, **EVGA / Sapphire / Palit / Gainward / Zotac GPU I2C** drivers, and a native **Windows PawnIO** SMBus backend (`\\.\PawnIO`, no WinRing0).
+  - **Optional OpenRGB SDK v6 TCP Server & Client Bridge (`openrgb_sdk.rs`, port 6742, off by default):** lets OpenRGB SDK apps control ARGBfy natively (`openrgb_sdk_server = true`) and optionally bridges legacy OpenRGB controllers (`openrgb_bridge_endpoints`).
+- **System tray "Check for Updates" menu item:** raises the ARGBfy window to the About tab and triggers the GitHub Releases version check (always prompting before downloading or installing).
+- Byte-level mock-transport unit tests for every new driver and transport, zero-duplicate VID:PID conformance verification, and GUI tray/window-command unit tests (109 workspace tests total).
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

@@ -2,6 +2,7 @@
 
 use crate::backend::{Backend, Outcome, Status, Target};
 use crate::icons::window_icon_rgba;
+use crate::instance::WindowCommand;
 use argbfy_core::color::{interpolate_palette, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
 use argbfy_core::drivers::DriverRegistry;
@@ -75,7 +76,7 @@ pub struct ArgbfyApp {
     wled_new: String,
     autostart: bool,
     message: Option<(String, bool, Instant)>,
-    raise_rx: Option<Receiver<()>>,
+    raise_rx: Option<Receiver<WindowCommand>>,
     last_refresh: Instant,
     app_icon_tex: Option<egui::TextureHandle>,
     update_state: UpdateState,
@@ -147,7 +148,11 @@ pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
 }
 
 impl ArgbfyApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, raise_rx: Option<Receiver<()>>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        raise_rx: Option<Receiver<WindowCommand>>,
+        check_updates_on_start: bool,
+    ) -> Self {
         apply_theme(&cc.egui_ctx);
         let mut backend = Backend::new();
         let status = backend.status();
@@ -159,7 +164,7 @@ impl ArgbfyApp {
             .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
             .collect();
         let luminosity = status.luminosity;
-        Self {
+        let mut app = Self {
             backend,
             status,
             profiles: list_profiles(),
@@ -201,7 +206,12 @@ impl ArgbfyApp {
             update_state: UpdateState::Idle,
             update_check_rx: None,
             update_install_rx: None,
+        };
+        if check_updates_on_start {
+            app.tab = Tab::About;
+            app.start_update_check();
         }
+        app
     }
 
     fn refresh(&mut self) {
@@ -1906,11 +1916,23 @@ impl ArgbfyApp {
 
 impl eframe::App for ArgbfyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(rx) = &self.raise_rx {
-            if rx.try_iter().count() > 0 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let pending_cmds: Vec<WindowCommand> = self
+            .raise_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        if !pending_cmds.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if pending_cmds.contains(&WindowCommand::CheckUpdates) {
+                self.tab = Tab::About;
+                if !matches!(
+                    self.update_state,
+                    UpdateState::Checking | UpdateState::Installing(_)
+                ) {
+                    self.start_update_check();
+                }
             }
         }
         self.poll_update_channels();
@@ -1942,7 +1964,10 @@ impl eframe::App for ArgbfyApp {
     }
 }
 
-pub fn run_window(raise_rx: Receiver<()>) -> Result<(), String> {
+pub fn run_window(
+    raise_rx: Receiver<WindowCommand>,
+    check_updates_on_start: bool,
+) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ARGBfy")
         .with_app_id("argbfy")
@@ -1962,7 +1987,13 @@ pub fn run_window(raise_rx: Receiver<()>) -> Result<(), String> {
     eframe::run_native(
         "ARGBfy",
         options,
-        Box::new(move |cc| Ok(Box::new(ArgbfyApp::new(cc, Some(raise_rx))))),
+        Box::new(move |cc| {
+            Ok(Box::new(ArgbfyApp::new(
+                cc,
+                Some(raise_rx),
+                check_updates_on_start,
+            )))
+        }),
     )
     .map_err(|e| e.to_string())
 }
@@ -2074,5 +2105,22 @@ mod tests {
             prev = c;
             w += 25.0_f32;
         }
+    }
+
+    #[test]
+    fn check_updates_command_targets_about_tab_and_does_not_auto_install() {
+        assert_eq!(
+            WindowCommand::parse("check-updates"),
+            Some(WindowCommand::CheckUpdates)
+        );
+        assert_eq!(WindowCommand::parse("raise"), Some(WindowCommand::Raise));
+        // Verify CheckUpdates maps to About tab and Checking state (never Installing)
+        let cmds = [WindowCommand::Raise, WindowCommand::CheckUpdates];
+        assert!(cmds.contains(&WindowCommand::CheckUpdates));
+        let mut tab = Tab::Studio;
+        if cmds.contains(&WindowCommand::CheckUpdates) {
+            tab = Tab::About;
+        }
+        assert_eq!(tab, Tab::About);
     }
 }

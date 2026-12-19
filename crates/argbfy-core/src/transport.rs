@@ -253,6 +253,12 @@ pub trait HttpTransport: Send + Sync {
         headers: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<HttpResponse>;
+    fn put_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse>;
 }
 
 /// Production HTTP transport backed by ureq.
@@ -309,6 +315,26 @@ impl HttpTransport for UreqHttpTransport {
         let text = resp
             .into_string()
             .map_err(|e| ControllerError::Network(format!("POST {url} body: {e}")))?;
+        Ok(HttpResponse { status, body: text })
+    }
+
+    fn put_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse> {
+        let mut req = self.agent.put(url);
+        for &(k, v) in headers {
+            req = req.set(k, v);
+        }
+        let resp = req
+            .send_json(body.clone())
+            .map_err(|e| ControllerError::Network(format!("PUT {url}: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .into_string()
+            .map_err(|e| ControllerError::Network(format!("PUT {url} body: {e}")))?;
         Ok(HttpResponse { status, body: text })
     }
 }
@@ -390,6 +416,27 @@ impl HttpTransport for MockHttpTransport {
             status: 200,
             body: "{}".to_string(),
         }))
+    }
+
+    fn put_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse> {
+        let mut st = self.state.lock().unwrap();
+        st.requests.push(RecordedHttpRequest {
+            method: "PUT".to_string(),
+            url: url.to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body: Some(body.clone()),
+        });
+        st.responses
+            .pop_front()
+            .ok_or_else(|| ControllerError::Network(format!("no mock HTTP response for PUT {url}")))
     }
 }
 
@@ -1087,5 +1134,570 @@ impl SmbusTransport for MockSmbusTransport {
             .cloned()
             .map(|b| Box::new(b) as Box<dyn SmbusBus>)
             .ok_or_else(|| ControllerError::Smbus(format!("mock i2c bus {bus_id} not found")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCP transport (Yeelight, TP-Link Kasa, Home Assistant MQTT, OpenRGB SDK)
+// ---------------------------------------------------------------------------
+
+pub trait TcpStreamHandle: Send {
+    fn write_all(&mut self, data: &[u8]) -> Result<()>;
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            let n = self.read(&mut buf[offset..])?;
+            if n == 0 {
+                return Err(ControllerError::Network(
+                    "unexpected EOF on TCP stream".into(),
+                ));
+            }
+            offset += n;
+        }
+        Ok(())
+    }
+}
+
+pub trait TcpTransport: Send + Sync {
+    fn connect(&self, addr: &str, timeout_ms: u64) -> Result<Box<dyn TcpStreamHandle>>;
+}
+
+#[derive(Default)]
+pub struct StdTcpTransport;
+
+impl StdTcpTransport {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+struct StdTcpHandle {
+    stream: std::net::TcpStream,
+}
+
+impl TcpStreamHandle for StdTcpHandle {
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        self.stream
+            .write_all(data)
+            .map_err(|e| ControllerError::Network(format!("TCP write failed: {e}")))
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        use std::io::Read;
+        self.stream
+            .read(buf)
+            .map_err(|e| ControllerError::Network(format!("TCP read failed: {e}")))
+    }
+}
+
+impl TcpTransport for StdTcpTransport {
+    fn connect(&self, addr: &str, timeout_ms: u64) -> Result<Box<dyn TcpStreamHandle>> {
+        use std::net::ToSocketAddrs;
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(100));
+        let sock_addr = addr
+            .to_socket_addrs()
+            .map_err(|e| ControllerError::Network(format!("resolve {addr}: {e}")))?
+            .next()
+            .ok_or_else(|| ControllerError::Network(format!("no socket addresses for {addr}")))?;
+        let stream = std::net::TcpStream::connect_timeout(&sock_addr, timeout)
+            .map_err(|e| ControllerError::Network(format!("TCP connect {addr}: {e}")))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        Ok(Box::new(StdTcpHandle { stream }))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MockTcpState {
+    pub writes: Vec<Vec<u8>>,
+    pub read_queue: VecDeque<Vec<u8>>,
+    pub connected_addrs: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct MockTcpStream {
+    state: Arc<Mutex<MockTcpState>>,
+    pending: Vec<u8>,
+}
+
+impl MockTcpStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_read_bytes(&self, bytes: Vec<u8>) {
+        self.state.lock().unwrap().read_queue.push_back(bytes);
+    }
+
+    pub fn written_packets(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().writes.clone()
+    }
+
+    pub fn written_bytes(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .flat_map(|v| v.iter().copied())
+            .collect()
+    }
+}
+
+impl TcpStreamHandle for MockTcpStream {
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.state.lock().unwrap().writes.push(data.to_vec());
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.pending.is_empty() {
+            if let Some(next) = self.state.lock().unwrap().read_queue.pop_front() {
+                self.pending = next;
+            } else {
+                return Ok(0);
+            }
+        }
+        let n = buf.len().min(self.pending.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MockTcpTransport {
+    streams: Arc<Mutex<HashMap<String, MockTcpStream>>>,
+}
+
+impl MockTcpTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_endpoint(&self, addr: impl Into<String>, stream: MockTcpStream) {
+        self.streams.lock().unwrap().insert(addr.into(), stream);
+    }
+}
+
+impl TcpTransport for MockTcpTransport {
+    fn connect(&self, addr: &str, _timeout_ms: u64) -> Result<Box<dyn TcpStreamHandle>> {
+        let streams = self.streams.lock().unwrap();
+        let s = streams.get(addr).cloned().ok_or_else(|| {
+            ControllerError::Network(format!("mock TCP endpoint {addr} not found"))
+        })?;
+        s.state
+            .lock()
+            .unwrap()
+            .connected_addrs
+            .push(addr.to_string());
+        Ok(Box::new(s))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sysfs LED class transport (Linux /sys/class/leds multicolor/RGB)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysfsLedDevice {
+    pub name: String,
+    pub path: String,
+    pub max_brightness: u32,
+    pub multi_index: Vec<String>,
+}
+
+pub trait SysfsTransport: Send + Sync {
+    fn enumerate_leds(&self) -> Result<Vec<SysfsLedDevice>>;
+    fn write_attr(&self, device_path: &str, attr: &str, value: &str) -> Result<()>;
+}
+
+#[derive(Default)]
+pub struct LinuxSysfsTransport;
+
+impl LinuxSysfsTransport {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SysfsTransport for LinuxSysfsTransport {
+    fn enumerate_leds(&self) -> Result<Vec<SysfsLedDevice>> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut found = Vec::new();
+            let Ok(entries) = std::fs::read_dir("/sys/class/leds") else {
+                return Ok(found);
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let multi_index_path = path.join("multi_index");
+                if !multi_index_path.exists() {
+                    continue;
+                }
+                let Ok(index_raw) = std::fs::read_to_string(&multi_index_path) else {
+                    continue;
+                };
+                let multi_index: Vec<String> = index_raw
+                    .split_whitespace()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                if !(multi_index.iter().any(|c| c == "red")
+                    && multi_index.iter().any(|c| c == "green")
+                    && multi_index.iter().any(|c| c == "blue"))
+                {
+                    continue;
+                }
+                let max_brightness = std::fs::read_to_string(path.join("max_brightness"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(255)
+                    .max(1);
+                found.push(SysfsLedDevice {
+                    name: entry.file_name().to_string_lossy().to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    max_brightness,
+                    multi_index,
+                });
+            }
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(found)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    fn write_attr(&self, device_path: &str, attr: &str, value: &str) -> Result<()> {
+        let p = std::path::Path::new(device_path).join(attr);
+        std::fs::write(&p, value).map_err(ControllerError::Io)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MockSysfsState {
+    pub devices: Vec<SysfsLedDevice>,
+    pub writes: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Default)]
+pub struct MockSysfsTransport {
+    state: Arc<Mutex<MockSysfsState>>,
+}
+
+impl MockSysfsTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_device(&self, dev: SysfsLedDevice) {
+        self.state.lock().unwrap().devices.push(dev);
+    }
+
+    pub fn recorded_writes(&self) -> Vec<(String, String, String)> {
+        self.state.lock().unwrap().writes.clone()
+    }
+}
+
+impl SysfsTransport for MockSysfsTransport {
+    fn enumerate_leds(&self) -> Result<Vec<SysfsLedDevice>> {
+        Ok(self.state.lock().unwrap().devices.clone())
+    }
+
+    fn write_attr(&self, device_path: &str, attr: &str, value: &str) -> Result<()> {
+        self.state.lock().unwrap().writes.push((
+            device_path.to_string(),
+            attr.to_string(),
+            value.to_string(),
+        ));
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows PawnIO SMBus transport (no WinRing0, pure Win32 FFI)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod windows_pawnio {
+    use super::*;
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+
+    // PawnIO device IOCTL: CTL_CODE(0x8000, 0x841, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    const IOCTL_PIO_EXECUTE_FN: u32 = 0x8000_2104;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+
+        fn DeviceIoControl(
+            h_device: Handle,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    pub struct PawnIoBus {
+        handle: Handle,
+        info: SmbusBusInfo,
+    }
+
+    // SAFETY: Win32 file handles to \\.\PawnIO are thread-safe when serialized via &mut self.
+    unsafe impl Send for PawnIoBus {}
+
+    impl Drop for PawnIoBus {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    impl PawnIoBus {
+        fn execute(&self, fn_name: &str, inputs: &[u64], outputs: &mut [u64]) -> Result<()> {
+            let mut in_buf = Vec::with_capacity(32 + inputs.len() * 8);
+            let mut name_bytes = [0u8; 32];
+            let raw = fn_name.as_bytes();
+            let copy_len = raw.len().min(31);
+            name_bytes[..copy_len].copy_from_slice(&raw[..copy_len]);
+            in_buf.extend_from_slice(&name_bytes);
+            for &v in inputs {
+                in_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut out_bytes = vec![0u8; outputs.len() * 8];
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_PIO_EXECUTE_FN,
+                    in_buf.as_ptr() as *const c_void,
+                    in_buf.len() as u32,
+                    out_bytes.as_mut_ptr() as *mut c_void,
+                    out_bytes.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(ControllerError::Smbus(format!(
+                    "PawnIO execute '{fn_name}' failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            for (idx, chunk) in out_bytes.chunks_exact(8).enumerate() {
+                if idx < outputs.len() {
+                    outputs[idx] = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl SmbusBus for PawnIoBus {
+        fn info(&self) -> &SmbusBusInfo {
+            &self.info
+        }
+
+        fn read_byte_data(&mut self, addr: u8, reg: u8) -> Result<u8> {
+            let mut out = [0u64; 1];
+            self.execute(
+                "ioctl_smbus_xfer",
+                &[addr as u64, 1, reg as u64, 2, 0],
+                &mut out,
+            )?;
+            Ok((out[0] & 0xFF) as u8)
+        }
+
+        fn read_word_data(&mut self, addr: u8, reg: u8) -> Result<u16> {
+            let mut out = [0u64; 1];
+            self.execute(
+                "ioctl_smbus_xfer",
+                &[addr as u64, 1, reg as u64, 3, 0],
+                &mut out,
+            )?;
+            Ok((out[0] & 0xFFFF) as u16)
+        }
+
+        fn write_byte_data(&mut self, addr: u8, reg: u8, val: u8) -> Result<()> {
+            let mut out = [0u64; 1];
+            self.execute(
+                "ioctl_smbus_xfer",
+                &[addr as u64, 0, reg as u64, 2, val as u64],
+                &mut out,
+            )
+        }
+
+        fn write_word_data(&mut self, addr: u8, reg: u8, val: u16) -> Result<()> {
+            let mut out = [0u64; 1];
+            self.execute(
+                "ioctl_smbus_xfer",
+                &[addr as u64, 0, reg as u64, 3, val as u64],
+                &mut out,
+            )
+        }
+
+        fn write_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()> {
+            let mut args = Vec::with_capacity(5 + data.len().min(32));
+            args.extend_from_slice(&[addr as u64, 0, reg as u64, 5, data.len().min(32) as u64]);
+            for &b in data.iter().take(32) {
+                args.push(b as u64);
+            }
+            let mut out = [0u64; 1];
+            self.execute("ioctl_smbus_xfer", &args, &mut out)
+        }
+
+        fn write_i2c_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()> {
+            let mut args = Vec::with_capacity(5 + data.len().min(32));
+            args.extend_from_slice(&[addr as u64, 0, reg as u64, 8, data.len().min(32) as u64]);
+            for &b in data.iter().take(32) {
+                args.push(b as u64);
+            }
+            let mut out = [0u64; 1];
+            self.execute("ioctl_smbus_xfer", &args, &mut out)
+        }
+
+        fn write_quick(&mut self, addr: u8, read_write: u8) -> Result<()> {
+            let mut out = [0u64; 1];
+            self.execute(
+                "ioctl_smbus_xfer",
+                &[addr as u64, read_write as u64, 0, 0, 0],
+                &mut out,
+            )
+        }
+    }
+
+    pub fn open_pawnio_handle() -> Option<Handle> {
+        let wide: Vec<u16> = "\\\\.\\PawnIO\0".encode_utf16().collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(h)
+        }
+    }
+
+    pub fn enumerate() -> Result<Vec<SmbusBusInfo>> {
+        if let Some(h) = open_pawnio_handle() {
+            unsafe {
+                CloseHandle(h);
+            }
+            Ok(vec![SmbusBusInfo {
+                bus_id: 0,
+                name: "PawnIO SMBus (Windows)".into(),
+                pci_vendor: 0,
+                pci_device: 0,
+                pci_subvendor: 0,
+                pci_subdevice: 0,
+            }])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn open(bus_id: u32) -> Result<Box<dyn SmbusBus>> {
+        let handle = open_pawnio_handle().ok_or_else(|| {
+            ControllerError::Smbus(
+                "PawnIO driver not available (install PawnIO to enable Windows SMBus)".into(),
+            )
+        })?;
+        Ok(Box::new(PawnIoBus {
+            handle,
+            info: SmbusBusInfo {
+                bus_id,
+                name: "PawnIO SMBus (Windows)".into(),
+                pci_vendor: 0,
+                pci_device: 0,
+                pci_subvendor: 0,
+                pci_subdevice: 0,
+            },
+        }))
+    }
+}
+
+/// Production Windows PawnIO SMBus transport (no WinRing0).
+/// Returns no buses on non-Windows platforms.
+#[derive(Default)]
+pub struct WindowsPawnIoSmbusTransport;
+
+impl WindowsPawnIoSmbusTransport {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SmbusTransport for WindowsPawnIoSmbusTransport {
+    fn enumerate_buses(&self) -> Result<Vec<SmbusBusInfo>> {
+        #[cfg(target_os = "windows")]
+        {
+            windows_pawnio::enumerate()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    fn open_bus(&self, bus_id: u32) -> Result<Box<dyn SmbusBus>> {
+        #[cfg(target_os = "windows")]
+        {
+            windows_pawnio::open(bus_id)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err(ControllerError::Smbus(format!(
+                "PawnIO SMBus bus {bus_id} is only available on Windows"
+            )))
+        }
+    }
+}
+
+/// Returns the platform-appropriate SMBus transport (Linux /dev/i2c-* or Windows PawnIO).
+pub fn default_smbus_transport() -> Box<dyn SmbusTransport> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(WindowsPawnIoSmbusTransport::new())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(LinuxI2cSmbusTransport::new())
     }
 }

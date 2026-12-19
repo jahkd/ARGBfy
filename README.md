@@ -8,20 +8,21 @@ ARGBfy is a Rust Cargo workspace with three crates:
 
 | Crate | Binary / Role |
 |---|---|
-| `crates/argbfy-core` | Color math (perceptual gamma 2.2 and linear luminosity), 27 controller drivers across 5 transports (HID, HTTP, UDP, Serial, SMBus/I2C) with deterministic mocks, profiles, TOML config, IPC types (Unix socket on Linux, `127.0.0.1:47391` on Windows), and the GitHub Releases updater. |
+| `crates/argbfy-core` | Color math (perceptual gamma 2.2 and linear luminosity), 50 controller drivers across 7 transports (HID, HTTP, UDP, TCP, Serial, Sysfs, SMBus/I2C), plus optional OpenRGB SDK v6 server/bridge with deterministic mocks, profiles, TOML config, IPC types (Unix socket on Linux, `127.0.0.1:47391` on Windows), and the GitHub Releases updater. |
 | `crates/argbfy-cli` | `argbfy` console CLI and local daemon that keeps HID handles open across CLI, GUI, and tray calls (`$XDG_RUNTIME_DIR/argbfy.sock` on Linux, `127.0.0.1:47391` on Windows). |
 | `crates/argbfy-gui` | `argbfy-gui` `eframe`/`egui` desktop app with Lighting, Profiles, Devices & Zones, Settings & System, and About tabs. On Linux it also provides the `ksni` StatusNotifier tray icon (`--minimized`). On Windows it opens no console window. |
 
 ## Supported Controllers
 
-ARGBfy ships **27 built-in drivers** and **274 verified USB VID:PIDs** across five transports (`USB HID`, `HTTP`, `UDP`, `Serial`, and opt-in Linux `SMBus/I2C`). Run `argbfy drivers` for the full device table.
+ARGBfy ships **50 built-in drivers** and **1,219 verified USB VID:PIDs** across seven transports (`USB HID`, `HTTP`, `UDP`, `TCP`, `Serial`, Linux `Sysfs`, and opt-in `SMBus/I2C` via Linux `i2c-dev` or Windows `PawnIO`). Run `argbfy drivers` for the full device table.
 
 | Transport | Drivers | Coverage |
 |---|---|---|
-| **USB HID (11)** | `asus-aura-usb`, `corsair-lighting`, `nzxt-hue2`, `msi-mystic-light`, `gigabyte-rgb-fusion2`, `lianli-uni-hub`, `coolermaster-argb`, `razer-chroma`, `nollie-hid`, `drgb-hid`, `hid-lamparray` | Motherboards, ARGB hubs, fans, AIO coolers, cases, Strimer cables, docks, and USB-IF HID LampArray (Usage Page `0x0059`). |
-| **Network (HTTP & UDP, 7)** | `wled-http`, `e131-sacn`, `ddp-udp`, `artnet-dmx`, `govee-lan`, `wiz-udp`, `twinkly-xled` | WLED, E1.31 (sACN), DDP, Art-Net 4 (ArtDMX), Govee LAN, Philips WiZ, and Twinkly realtime strips. Configured in `config.toml`. |
+| **USB HID (20)** | `asus-aura-usb`, `asus-rog-peripherals`, `corsair-lighting`, `corsair-icue-link`, `nzxt-hue2`, `msi-mystic-light`, `gigabyte-rgb-fusion2`, `asrock-polychrome-usb`, `lianli-uni-hub`, `coolermaster-argb`, `thermaltake-evga`, `razer-chroma`, `qmk-openrgb`, `logitech-hidpp`, `steelseries`, `hyperx`, `wooting`, `nollie-hid`, `drgb-hid`, `hid-lamparray` | Motherboards, ARGB hubs, fans, AIO coolers, cases, Strimer cables, QMK/VIA/Keychron/Wooting keyboards, Logitech G, SteelSeries, HyperX, ASUS ROG, Razer Chroma peripherals, and USB-IF HID LampArray (`0x0059`). |
+| **Network, Smart Lighting & Bridge (15)** | `wled-http`, `e131-sacn`, `ddp-udp`, `artnet-dmx`, `govee-lan`, `wiz-udp`, `twinkly-xled`, `philips-hue`, `nanoleaf`, `lifx`, `yeelight`, `tplink-kasa`, `elgato`, `home-assistant-mqtt`, `openrgb-sdk-bridge` | WLED, E1.31, DDP, Art-Net 4, Govee, WiZ, Twinkly, Philips Hue, Nanoleaf, LIFX, Yeelight, TP-Link Kasa, Elgato, Home Assistant MQTT (Matter/Thread/Zigbee), and optional OpenRGB SDK v6 server/bridge (port 6742). |
 | **USB-Serial (2)** | `serial-adalight`, `serial-tpm2` | Adalight and TPM2 Arduino/ESP/RP2040 LED strips. Configured in `config.toml`. |
-| **Linux SMBus / I2C (7, opt-in)** | `ene-smbus`, `corsair-dram-smbus`, `crucial-dram-smbus`, `kingston-fury-smbus`, `asus-gpu-i2c`, `gigabyte-gpu-i2c`, `msi-gpu-i2c` | DDR4/DDR5 RGB DRAM (G.Skill, TeamGroup, Patriot, ADATA/XPG, Corsair, Crucial, Kingston Fury) and ASUS/Gigabyte/MSI GPUs. Off by default; enable with `smbus_enabled = true` in `config.toml` or Settings. |
+| **Linux Sysfs (1)** | `linux-sysfs-leds` | Standard `/sys/class/leds` multicolor/RGB devices (laptop keyboards, handhelds, kernel LEDs). |
+| **SMBus / I2C (12, opt-in)** | `ene-smbus`, `corsair-dram-smbus`, `crucial-dram-smbus`, `kingston-fury-smbus`, `asrock-polychrome-smbus`, `asus-gpu-i2c`, `gigabyte-gpu-i2c`, `msi-gpu-i2c`, `evga-gpu-i2c`, `sapphire-gpu-i2c`, `palit-gpu-i2c`, `zotac-gpu-i2c` | DDR4/DDR5 RGB DRAM, ASRock Polychrome SMBus boards, and ASUS/Gigabyte/MSI/EVGA/Sapphire/Palit/Gainward/Zotac GPUs via Linux `/dev/i2c-*` or Windows `PawnIO` (no WinRing0). Off by default (`smbus_enabled = true`). |
 
 ## Quick Start & Installation
 
@@ -38,15 +39,15 @@ Download the package for your architecture from [GitHub Releases](https://github
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./argbfy_1.1.0_amd64.deb
+sudo apt install ./argbfy_1.1.1_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install ./argbfy-1.1.0-1.x86_64.rpm
+sudo dnf install ./argbfy-1.1.1-1.x86_64.rpm
 
 # AppImage
-chmod +x argbfy-1.1.0-linux-x86_64.AppImage
-./argbfy-1.1.0-linux-x86_64.AppImage            # opens the GUI
-./argbfy-1.1.0-linux-x86_64.AppImage --cli list # runs the CLI
+chmod +x argbfy-1.1.1-linux-x86_64.AppImage
+./argbfy-1.1.1-linux-x86_64.AppImage            # opens the GUI
+./argbfy-1.1.1-linux-x86_64.AppImage --cli list # runs the CLI
 
 # Portable archive
 tar -xzf argbfy-linux-x86_64.tar.gz

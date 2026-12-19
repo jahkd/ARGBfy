@@ -1,33 +1,52 @@
 //! Multi-vendor RGB/ARGB driver registry and udev rule generator.
 
 pub mod artnet;
+pub mod asrock;
 pub mod asus_aura;
+pub mod asus_rog_peripherals;
 pub mod coolermaster;
 pub mod corsair;
+pub mod corsair_icue;
 pub mod ddp;
 pub mod dram_smbus;
 pub mod drgb;
 pub mod e131;
+pub mod elgato;
 pub mod ene_smbus;
 pub mod gigabyte;
 pub mod govee;
 pub mod gpu_i2c;
+pub mod ha_mqtt;
 pub mod hid_lamparray;
+pub mod hyperx;
+pub mod kasa;
 pub mod lianli;
+pub mod lifx;
+pub mod logitech;
 pub mod msi;
+pub mod nanoleaf;
 pub mod nollie;
 pub mod nzxt;
+pub mod philips_hue;
+pub mod qmk_openrgb;
 pub mod razer;
 pub mod serial_strip;
+pub mod steelseries;
+pub mod sysfs_leds;
+pub mod thermaltake_evga;
 pub mod twinkly;
 pub mod wiz;
 pub mod wled;
+pub mod wooting;
+pub mod yeelight;
 
 use crate::config::AppConfig;
 use crate::controller::{Result, RgbController};
+use crate::openrgb_sdk::OpenRgbBridgeDriver;
 use crate::transport::{
-    HidDeviceInfo, HidTransport, HttpTransport, LinuxI2cSmbusTransport, OsSerialTransport,
-    SerialTransport, SmbusTransport, StdUdpTransport, UdpTransport, UreqHttpTransport,
+    default_smbus_transport, HidDeviceInfo, HidTransport, HttpTransport, LinuxSysfsTransport,
+    OsSerialTransport, SerialTransport, SmbusTransport, StdTcpTransport, StdUdpTransport,
+    SysfsTransport, TcpTransport, UdpTransport, UreqHttpTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -88,6 +107,15 @@ impl DriverRegistry {
                 Box::new(razer::RazerChromaDriver),
                 Box::new(nollie::NollieDriver),
                 Box::new(drgb::DrgbDriver),
+                Box::new(qmk_openrgb::QmkOpenRgbDriver),
+                Box::new(logitech::LogitechDriver),
+                Box::new(steelseries::SteelSeriesDriver),
+                Box::new(hyperx::HyperXDriver),
+                Box::new(wooting::WootingDriver),
+                Box::new(corsair_icue::CorsairIcueLinkDriver),
+                Box::new(asrock::AsrockUsbDriver),
+                Box::new(thermaltake_evga::ThermaltakeEvgaDriver),
+                Box::new(asus_rog_peripherals::AsusRogPeripheralDriver),
             ],
             lamparray_plugin: hid_lamparray::HidLampArrayDriver,
         }
@@ -105,17 +133,32 @@ impl DriverRegistry {
         list.push(govee::descriptor());
         list.push(wiz::descriptor());
         list.push(twinkly::descriptor());
+        list.push(philips_hue::PhilipsHueDriver::descriptor());
+        list.push(nanoleaf::NanoleafDriver::descriptor());
+        list.push(lifx::LifxDriver::descriptor());
+        list.push(yeelight::YeelightDriver::descriptor());
+        list.push(kasa::KasaDriver::descriptor());
+        list.push(elgato::ElgatoDriver::descriptor());
+        list.push(ha_mqtt::HaMqttDriver::descriptor());
+        list.push(OpenRgbBridgeDriver::descriptor());
         // Serial LED strip drivers
         list.push(serial_strip::descriptor_adalight());
         list.push(serial_strip::descriptor_tpm2());
+        // Linux /sys/class/leds multicolor RGB driver
+        list.push(sysfs_leds::SysfsLedsDriver::descriptor());
         // SMBus / I2C drivers (opt-in via smbus_enabled)
         list.push(ene_smbus::descriptor());
         list.push(dram_smbus::descriptor_corsair_dram());
         list.push(dram_smbus::descriptor_crucial_dram());
         list.push(dram_smbus::descriptor_kingston_fury());
+        list.push(asrock::descriptor_asrock_smbus());
         list.push(gpu_i2c::descriptor_asus_gpu());
         list.push(gpu_i2c::descriptor_gigabyte_gpu());
         list.push(gpu_i2c::descriptor_msi_gpu());
+        list.push(gpu_i2c::descriptor_evga_gpu());
+        list.push(gpu_i2c::descriptor_sapphire_gpu());
+        list.push(gpu_i2c::descriptor_palit_gpu());
+        list.push(gpu_i2c::descriptor_zotac_gpu());
         list
     }
 
@@ -126,9 +169,20 @@ impl DriverRegistry {
     ) -> Vec<Box<dyn RgbController>> {
         let http: Arc<dyn HttpTransport> = Arc::new(UreqHttpTransport::new());
         let udp: Arc<dyn UdpTransport> = Arc::new(StdUdpTransport::new());
+        let tcp: Arc<dyn TcpTransport> = Arc::new(StdTcpTransport::new());
+        let sysfs: Arc<dyn SysfsTransport> = Arc::new(LinuxSysfsTransport::new());
         let serial = OsSerialTransport::new();
-        let smbus = LinuxI2cSmbusTransport::new();
-        self.detect_with_transports(transport, http, udp, &serial, &smbus, config)
+        let smbus = default_smbus_transport();
+        self.detect_with_all_transports(
+            transport,
+            http,
+            udp,
+            tcp,
+            &serial,
+            sysfs,
+            smbus.as_ref(),
+            config,
+        )
     }
 
     pub fn detect_with_transports(
@@ -137,6 +191,23 @@ impl DriverRegistry {
         http: Arc<dyn HttpTransport>,
         udp: Arc<dyn UdpTransport>,
         serial: &dyn SerialTransport,
+        smbus: &dyn SmbusTransport,
+        config: &AppConfig,
+    ) -> Vec<Box<dyn RgbController>> {
+        let tcp: Arc<dyn TcpTransport> = Arc::new(StdTcpTransport::new());
+        let sysfs: Arc<dyn SysfsTransport> = Arc::new(LinuxSysfsTransport::new());
+        self.detect_with_all_transports(hid, http, udp, tcp, serial, sysfs, smbus, config)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_with_all_transports(
+        &self,
+        hid: &dyn HidTransport,
+        http: Arc<dyn HttpTransport>,
+        udp: Arc<dyn UdpTransport>,
+        tcp: Arc<dyn TcpTransport>,
+        serial: &dyn SerialTransport,
+        sysfs: Arc<dyn SysfsTransport>,
         smbus: &dyn SmbusTransport,
         config: &AppConfig,
     ) -> Vec<Box<dyn RgbController>> {
@@ -237,6 +308,44 @@ impl DriverRegistry {
             }
         }
 
+        for ep in &config.hue_endpoints {
+            found.push(philips_hue::PhilipsHueDriver::connect(ep, http.clone()));
+        }
+        for ep in &config.nanoleaf_endpoints {
+            found.push(nanoleaf::NanoleafDriver::connect(ep, http.clone()));
+        }
+        for ep in &config.lifx_endpoints {
+            found.push(lifx::LifxDriver::connect(ep, udp.clone()));
+        }
+        for ep in &config.yeelight_endpoints {
+            found.push(yeelight::YeelightDriver::connect(ep, tcp.clone()));
+        }
+        for ep in &config.kasa_endpoints {
+            found.push(kasa::KasaDriver::connect(ep, tcp.clone()));
+        }
+        for ep in &config.elgato_endpoints {
+            found.push(elgato::ElgatoDriver::connect(ep, http.clone()));
+        }
+        for ep in &config.ha_mqtt_endpoints {
+            found.push(ha_mqtt::HaMqttDriver::connect(ep, tcp.clone()));
+        }
+        for ep in &config.openrgb_bridge_endpoints {
+            match OpenRgbBridgeDriver::connect(ep, tcp.clone()) {
+                Ok(mut bridged) => found.append(&mut bridged),
+                Err(e) => eprintln!(
+                    "[argbfy] OpenRGB bridge '{}:{}' unreachable: {e}",
+                    ep.host, ep.port
+                ),
+            }
+        }
+
+        // Linux /sys/class/leds multicolor/RGB LEDs
+        if config.sysfs_leds_enabled {
+            if let Ok(mut leds) = sysfs_leds::SysfsLedsDriver::detect(sysfs) {
+                found.append(&mut leds);
+            }
+        }
+
         // Serial LED strips
         for strip in &config.serial_strips {
             match serial_strip::SerialStripController::open(strip, serial) {
@@ -291,6 +400,31 @@ impl DriverRegistry {
                     if let Some(addr) = gpu_i2c::probe_msi_gpu(probe_bus.as_mut()) {
                         if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
                             found.push(Box::new(gpu_i2c::MsiGpuI2cController::new(bus, addr)));
+                        }
+                    }
+                    if let Some((maj, min)) = asrock::probe_asrock_smbus(probe_bus.as_mut()) {
+                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
+                            found.push(Box::new(asrock::AsrockSmbusController::new(bus, maj, min)));
+                        }
+                    }
+                    if let Some(addr) = gpu_i2c::probe_evga_gpu(probe_bus.as_mut()) {
+                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
+                            found.push(Box::new(gpu_i2c::EvgaGpuI2cController::new(bus, addr)));
+                        }
+                    }
+                    if let Some(addr) = gpu_i2c::probe_sapphire_gpu(probe_bus.as_mut()) {
+                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
+                            found.push(Box::new(gpu_i2c::SapphireGpuI2cController::new(bus, addr)));
+                        }
+                    }
+                    if let Some(addr) = gpu_i2c::probe_palit_gpu(probe_bus.as_mut()) {
+                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
+                            found.push(Box::new(gpu_i2c::PalitGpuI2cController::new(bus, addr)));
+                        }
+                    }
+                    if let Some(addr) = gpu_i2c::probe_zotac_gpu(probe_bus.as_mut()) {
+                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
+                            found.push(Box::new(gpu_i2c::ZotacGpuI2cController::new(bus, addr)));
                         }
                     }
                 }
@@ -528,5 +662,33 @@ mod tests {
         assert!(found_with_smbus
             .iter()
             .any(|c| c.info().driver == "ene-smbus"));
+    }
+
+    #[test]
+    fn conformance_zero_duplicate_vid_pids_across_all_hid_drivers() {
+        let registry = DriverRegistry::new();
+        let mut seen: std::collections::HashMap<(u16, u16), &'static str> =
+            std::collections::HashMap::new();
+        let mut total_ids = 0usize;
+        for desc in registry.descriptors() {
+            for dev in &desc.devices {
+                total_ids += 1;
+                if let Some(prev) = seen.insert((dev.vendor_id, dev.product_id), desc.id) {
+                    panic!(
+                        "Duplicate VID:PID {:04x}:{:04x} ({}) in driver '{}' (already owned by '{}')",
+                        dev.vendor_id, dev.product_id, dev.model, desc.id, prev
+                    );
+                }
+            }
+        }
+        assert!(
+            total_ids >= 1000,
+            "expected >= 1000 verified USB VID:PIDs, got {total_ids}"
+        );
+        assert!(
+            registry.descriptors().len() >= 45,
+            "expected >= 45 drivers, got {}",
+            registry.descriptors().len()
+        );
     }
 }

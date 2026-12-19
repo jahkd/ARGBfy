@@ -6,6 +6,7 @@ pub mod config;
 pub mod controller;
 pub mod drivers;
 pub mod ipc;
+pub mod openrgb_sdk;
 pub mod profile;
 pub mod transport;
 pub mod updater;
