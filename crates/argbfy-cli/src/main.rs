@@ -6,7 +6,8 @@ use argbfy_core::controller::{DeviceSnapshot, RgbController};
 use argbfy_core::drivers::DriverRegistry;
 use argbfy_core::ipc::{send_request, DaemonRequest, DaemonResponse};
 use argbfy_core::profile::{
-    find_profile, init_profiles, list_profiles, save_profile_to, ProfileEffect,
+    find_profile, group_profiles, init_profiles, list_profiles, save_profile_to, ProfileCategory,
+    ProfileEffect,
 };
 use argbfy_core::transport::HidApiTransport;
 use argbfy_core::updater::{check_for_updates, install_update, UpdateCheckOutcome};
@@ -130,6 +131,12 @@ enum Command {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// List profiles grouped by category (same as 'argbfy profile list').
+    Profiles {
+        /// Show only one category (e.g. essentials, solids, ambient, neon, nature, hardware, custom).
+        #[arg(short, long)]
+        category: Option<String>,
+    },
     /// Run the local daemon that holds HID handles for CLI, GUI, and tray clients.
     Daemon {
         /// Apply this profile automatically on daemon startup.
@@ -170,9 +177,13 @@ enum ZoneAction {
 
 #[derive(Subcommand)]
 enum ProfileAction {
-    /// List all available profiles (saved + built-in).
-    List,
-    /// Write all 19 built-in profiles into ~/.config/argbfy/profiles/.
+    /// List all available profiles (saved + built-in), grouped by category.
+    List {
+        /// Show only one category (e.g. essentials, solids, ambient, neon, nature, hardware, custom).
+        #[arg(short, long)]
+        category: Option<String>,
+    },
+    /// Install missing built-in profiles into ~/.config/argbfy/profiles/ and backfill categories.
     Init {
         /// Bake a default luminosity percentage (0-100) into generated profiles.
         #[arg(short, long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
@@ -265,6 +276,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Profile { action } => handle_profile_cmd(action),
+        Command::Profiles { category } => list_profiles_grouped(category.as_deref()),
         Command::Daemon { profile } => run_daemon(&socket_path, &config, profile.as_deref()),
         Command::List { json } => {
             if !cli.direct {
@@ -470,25 +482,47 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+fn list_profiles_grouped(category: Option<&str>) -> Result<(), String> {
+    let filter = match category {
+        Some(c) => Some(ProfileCategory::parse(c).ok_or_else(|| {
+            let names: Vec<&str> = ProfileCategory::ALL.iter().map(|c| c.id()).collect();
+            format!(
+                "unknown category '{c}' (expected one of: {})",
+                names.join(", ")
+            )
+        })?),
+        None => None,
+    };
+    let profiles = list_profiles();
+    let mut shown = 0usize;
+    for (cat, items) in group_profiles(&profiles) {
+        if filter.is_some_and(|f| f != cat) {
+            continue;
+        }
+        if shown > 0 {
+            println!();
+        }
+        println!("{} ({})", cat.label(), items.len());
+        println!("  {:<22} {:<10} DESCRIPTION", "NAME", "LUM-ABLE");
+        for p in items {
+            let lum = if p.supports_software_luminosity() {
+                "yes"
+            } else {
+                "hw-only"
+            };
+            println!("  {:<22} {:<10} {}", p.name, lum, p.description);
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        println!("No profiles in this category.");
+    }
+    Ok(())
+}
+
 fn handle_profile_cmd(action: ProfileAction) -> Result<(), String> {
     match action {
-        ProfileAction::List => {
-            let profiles = list_profiles();
-            println!(
-                "{:<22} {:<10} {:<10} DESCRIPTION",
-                "NAME", "CATEGORY", "LUM-ABLE"
-            );
-            for p in profiles {
-                let cat = format!("{:?}", p.category).to_lowercase();
-                let lum = if p.supports_software_luminosity() {
-                    "yes"
-                } else {
-                    "hw-only"
-                };
-                println!("{:<22} {:<10} {:<10} {}", p.name, cat, lum, p.description);
-            }
-            Ok(())
-        }
+        ProfileAction::List { category } => list_profiles_grouped(category.as_deref()),
         ProfileAction::Init {
             luminosity,
             linear,
@@ -993,6 +1027,10 @@ fn run_daemon(
         let _ = std::fs::remove_file(socket_path);
     }
     let mut config = initial_config.clone();
+    // Install newly added built-in profiles and backfill legacy categories.
+    if let Err(e) = argbfy_core::profile::sync_builtin_profiles() {
+        eprintln!("warning: could not sync built-in profiles: {e}");
+    }
     let shared_ctrls: SharedControllers = Arc::new(Mutex::new(detect_direct(&config)?));
     let mut animator = SoftwareAnimator::new();
     println!(

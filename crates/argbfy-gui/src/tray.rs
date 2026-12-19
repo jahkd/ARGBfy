@@ -4,7 +4,7 @@ use crate::backend::{Backend, Target};
 use crate::icons::tray_pixmaps;
 use crate::instance;
 use argbfy_core::config::AppConfig;
-use argbfy_core::profile::{list_profiles, Profile};
+use argbfy_core::profile::{group_profiles, list_profiles, Profile};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{MenuItem, Tray};
 
@@ -70,15 +70,30 @@ impl ArgbfyTray {
     }
 }
 
-/// Profiles ordered with Dark Zero and motherboard-default first.
+/// Profiles ordered by category, then by name.
 pub fn ordered_profiles() -> Vec<Profile> {
-    let mut all = list_profiles();
-    all.sort_by_key(|p| match p.name.as_str() {
-        "Dark Zero" => (0, String::new()),
-        "motherboard-default" => (1, String::new()),
-        _ => (2, p.name.to_lowercase()),
-    });
-    all
+    list_profiles()
+}
+
+/// Tray "Quick Profiles" layout: one submenu per non-empty category, in
+/// display order, listing (profile name, is_active) entries sorted by name.
+pub fn tray_profile_groups(
+    profiles: &[Profile],
+    active: Option<&str>,
+) -> Vec<(String, Vec<(String, bool)>)> {
+    group_profiles(profiles)
+        .into_iter()
+        .map(|(cat, items)| {
+            let entries = items
+                .into_iter()
+                .map(|p| {
+                    let checked = active.is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+                    (p.name, checked)
+                })
+                .collect();
+            (cat.label().to_string(), entries)
+        })
+        .collect()
 }
 
 impl Tray for ArgbfyTray {
@@ -125,17 +140,32 @@ impl Tray for ArgbfyTray {
         );
 
         let mut profile_items: Vec<MenuItem<Self>> = Vec::new();
-        for p in &self.profiles {
-            let name = p.name.clone();
-            let checked = self
-                .active_profile
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(&name));
+        for (cat_label, entries) in
+            tray_profile_groups(&self.profiles, self.active_profile.as_deref())
+        {
+            let mut group: Vec<MenuItem<Self>> = Vec::new();
+            let mut group_active = false;
+            for (name, checked) in entries {
+                group_active |= checked;
+                group.push(
+                    CheckmarkItem {
+                        label: name.replace('_', "__"),
+                        checked,
+                        activate: Box::new(move |this: &mut Self| this.apply(&name)),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            let label = if group_active {
+                format!("{cat_label}  *")
+            } else {
+                cat_label
+            };
             profile_items.push(
-                CheckmarkItem {
-                    label: name.replace('_', "__"),
-                    checked,
-                    activate: Box::new(move |this: &mut Self| this.apply(&name)),
+                SubMenu {
+                    label,
+                    submenu: group,
                     ..Default::default()
                 }
                 .into(),
@@ -248,4 +278,60 @@ pub fn run_tray() -> Result<(), String> {
     }
     instance::cleanup_tray_socket();
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use argbfy_core::profile::builtin_profiles;
+
+    #[test]
+    fn tray_groups_one_submenu_per_category_in_display_order() {
+        let all = builtin_profiles();
+        let groups = tray_profile_groups(&all, None);
+        let labels: Vec<&str> = groups.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Essentials",
+                "Solids & Accents",
+                "Ambient & Workspace",
+                "Neon & Synth",
+                "Nature & Sky",
+                "Hardware Effects",
+            ]
+        );
+        let total: usize = groups.iter().map(|(_, e)| e.len()).sum();
+        assert_eq!(total, all.len());
+        assert!(groups.iter().all(|(_, e)| !e.is_empty()));
+    }
+
+    #[test]
+    fn tray_groups_check_only_the_active_profile_case_insensitively() {
+        let all = builtin_profiles();
+        let groups = tray_profile_groups(&all, Some("TOKYO NIGHT"));
+        let checked: Vec<&String> = groups
+            .iter()
+            .flat_map(|(_, e)| e.iter())
+            .filter(|(_, c)| *c)
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(checked, vec!["Tokyo Night"]);
+        let none = tray_profile_groups(&all, None);
+        assert!(none.iter().flat_map(|(_, e)| e.iter()).all(|(_, c)| !c));
+    }
+
+    #[test]
+    fn tray_groups_include_custom_profiles_last() {
+        let mut all = builtin_profiles();
+        let mut mine = all[0].clone();
+        mine.name = "My Desk".into();
+        mine.category = argbfy_core::profile::ProfileCategory::Custom;
+        all.push(mine);
+        let groups = tray_profile_groups(&all, None);
+        let (label, entries) = groups.last().unwrap();
+        assert_eq!(label, "Custom");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "My Desk");
+    }
 }

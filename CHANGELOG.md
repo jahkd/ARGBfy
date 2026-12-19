@@ -4,6 +4,20 @@ All notable changes to ARGBfy are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-20
+
+### Added
+- 22 new built-in profiles, for 41 in total. The original 19 keep their names.
+- Profile categories: Essentials, Solids & Accents, Ambient & Workspace, Neon & Synth, Nature & Sky, Hardware Effects, and Custom for user-saved profiles.
+- Profiles tab: category filter pills with counts, a search box, and profiles listed under category headers.
+- `argbfy profiles [--category <name>]`, equivalent to `argbfy profile list`, prints profiles grouped by category.
+- Linux tray: **Quick Profiles** lists profiles in one submenu per category. The submenu holding the active profile is marked with `*`.
+
+### Changed
+- Profile lists are ordered by category, then by name.
+- The daemon installs missing built-in profiles on start and rewrites missing or legacy profile categories (`utility`, `gradient`, `animated`) without changing other fields.
+- Saved profiles without a `category` field load as Custom, or use their built-in category if the name matches a built-in profile.
+
 ## [1.0.3] - 2026-12-20
 
 ### Fixed

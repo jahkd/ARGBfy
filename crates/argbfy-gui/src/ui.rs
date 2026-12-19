@@ -6,8 +6,8 @@ use argbfy_core::color::{interpolate_palette, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
 use argbfy_core::drivers::DriverRegistry;
 use argbfy_core::profile::{
-    delete_profile, is_builtin, list_profiles, save_profile_to, Profile, ProfileCategory,
-    ProfileEffect,
+    delete_profile, group_profiles, is_builtin, list_profiles, save_profile_to, Profile,
+    ProfileCategory, ProfileEffect,
 };
 use argbfy_core::updater::{
     check_for_updates, install_update, ReleaseUpdateInfo, UpdateCheckOutcome, UpgradeReport,
@@ -43,14 +43,8 @@ enum StudioMode {
     Hardware,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProfileFilter {
-    All,
-    Utility,
-    Gradients,
-    Animated,
-    Custom,
-}
+/// Profiles tab category filter: `None` shows all categories.
+type ProfileFilter = Option<ProfileCategory>;
 
 pub struct ArgbfyApp {
     backend: Backend,
@@ -73,6 +67,7 @@ pub struct ArgbfyApp {
     lum_dragging: bool,
     last_lum_sent: Instant,
     filter: ProfileFilter,
+    profile_search: String,
     zone_edits: Vec<Vec<usize>>,
     cfg_default_lum: u8,
     cfg_curve: LuminosityCurve,
@@ -188,7 +183,8 @@ impl ArgbfyApp {
             curve: status_curve,
             lum_dragging: false,
             last_lum_sent: Instant::now(),
-            filter: ProfileFilter::All,
+            filter: None,
+            profile_search: String::new(),
             zone_edits,
             cfg_default_lum: cfg.default_luminosity,
             cfg_curve: cfg.luminosity_curve,
@@ -809,15 +805,20 @@ impl ArgbfyApp {
 
     fn profiles_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Profiles");
+        let profiles = self.profiles.clone();
         ui.horizontal_wrapped(|ui| {
-            for (f, label) in [
-                (ProfileFilter::All, "All"),
-                (ProfileFilter::Utility, "Utility"),
-                (ProfileFilter::Gradients, "Gradients"),
-                (ProfileFilter::Animated, "Hardware Animated"),
-                (ProfileFilter::Custom, "Custom"),
-            ] {
-                ui.selectable_value(&mut self.filter, f, label);
+            for (value, label) in category_pills(&profiles) {
+                ui.selectable_value(&mut self.filter, value, label);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.profile_search)
+                    .hint_text("Search profiles")
+                    .desired_width(220.0),
+            );
+            if !self.profile_search.is_empty() && ui.button("Clear").clicked() {
+                self.profile_search.clear();
             }
             if ui.button("Reload list").clicked() {
                 self.profiles = list_profiles();
@@ -827,46 +828,45 @@ impl ArgbfyApp {
         let startup = AppConfig::load()
             .startup_profile
             .unwrap_or_else(|| "Dark Zero".into());
-        let profiles = self.profiles.clone();
-        let visible: Vec<&Profile> = profiles
-            .iter()
-            .filter(|p| {
-                let custom = !is_builtin(&p.name) || p.category == ProfileCategory::Custom;
-                match self.filter {
-                    ProfileFilter::All => true,
-                    ProfileFilter::Utility => p.category == ProfileCategory::Utility,
-                    ProfileFilter::Gradients => p.category == ProfileCategory::Gradient,
-                    ProfileFilter::Animated => p.category == ProfileCategory::Animated,
-                    ProfileFilter::Custom => custom,
-                }
-            })
-            .collect();
+        let visible = filter_profiles(&profiles, self.filter, &self.profile_search);
         if visible.is_empty() {
-            ui.label(RichText::new("No profiles in this category.").color(MUTED));
+            ui.label(RichText::new("No matching profiles.").color(MUTED));
             return;
         }
 
         let mut action: Option<(u8, String)> = None;
-        let gap = 12.0;
+        let gap = 12.0_f32;
         let avail = ui.available_width();
-        let cols = ((avail + gap) / (250.0 + gap)).floor().clamp(1.0, 4.0) as usize;
-        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let cols = profile_grid_columns(avail, gap);
+        let card_w = ((avail - gap * (cols as f32 - 1.0_f32)) / cols as f32).floor();
 
-        for row in visible.chunks(cols) {
+        for (cat, items) in group_profiles(&visible) {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for p in row {
-                    let custom = !is_builtin(&p.name) || p.category == ProfileCategory::Custom;
-                    let active = self
-                        .status
-                        .active_profile
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
-                    let is_startup = startup.eq_ignore_ascii_case(&p.name);
-                    profile_card(ui, p, card_w, custom, active, is_startup, &mut action);
-                }
+                ui.label(RichText::new(cat.label()).size(15.0_f32).strong());
+                ui.label(
+                    RichText::new(format!("{}", items.len()))
+                        .color(MUTED)
+                        .size(12.0_f32),
+                );
             });
-            ui.add_space(gap);
+            ui.add_space(6.0_f32);
+            for row in items.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for p in row {
+                        let custom = !is_builtin(&p.name) || p.category == ProfileCategory::Custom;
+                        let active = self
+                            .status
+                            .active_profile
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+                        let is_startup = startup.eq_ignore_ascii_case(&p.name);
+                        profile_card(ui, p, card_w, custom, active, is_startup, &mut action);
+                    }
+                });
+                ui.add_space(gap);
+            }
+            ui.add_space(6.0_f32);
         }
 
         if let Some((kind, name)) = action {
@@ -1242,6 +1242,42 @@ pub fn set_startup_profile(name: &str) -> Result<String, String> {
 }
 
 /// Compact fixed-size profile card: preview banner, name + badges, action buttons.
+/// Profiles matching the category filter (None = all) and a case-insensitive
+/// search over name and description.
+pub fn filter_profiles(profiles: &[Profile], filter: ProfileFilter, search: &str) -> Vec<Profile> {
+    let query = search.trim().to_lowercase();
+    profiles
+        .iter()
+        .filter(|p| filter.is_none_or(|c| p.category == c))
+        .filter(|p| {
+            query.is_empty()
+                || p.name.to_lowercase().contains(&query)
+                || p.description.to_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Category pills for the Profiles tab: None (All) plus every category that
+/// has at least one profile, with its profile count.
+pub fn category_pills(profiles: &[Profile]) -> Vec<(ProfileFilter, String)> {
+    let mut pills = vec![(None, "All".to_string())];
+    for cat in ProfileCategory::ALL {
+        let count = profiles.iter().filter(|p| p.category == cat).count();
+        if count > 0 {
+            pills.push((Some(cat), format!("{} ({count})", cat.label())));
+        }
+    }
+    pills
+}
+
+/// Number of card columns for the profile grid at the given available width.
+pub fn profile_grid_columns(avail: f32, gap: f32) -> usize {
+    ((avail + gap) / (250.0_f32 + gap))
+        .floor()
+        .clamp(1.0_f32, 4.0_f32) as usize
+}
+
 #[allow(clippy::too_many_arguments)]
 fn profile_card(
     ui: &mut egui::Ui,
@@ -1904,4 +1940,114 @@ pub fn run_window(raise_rx: Receiver<()>) -> Result<(), String> {
         Box::new(move |cc| Ok(Box::new(ArgbfyApp::new(cc, Some(raise_rx))))),
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argbfy_core::profile::{builtin_profiles, group_profiles};
+
+    fn custom(name: &str, desc: &str) -> Profile {
+        Profile {
+            name: name.into(),
+            category: ProfileCategory::Custom,
+            description: desc.into(),
+            effect: ProfileEffect::Solid { color: Rgb::WHITE },
+            luminosity: 100,
+        }
+    }
+
+    fn catalog() -> Vec<Profile> {
+        let mut all = builtin_profiles();
+        all.push(custom("My Desk", "User saved desk preset"));
+        all
+    }
+
+    #[test]
+    fn filter_all_returns_every_profile() {
+        let all = catalog();
+        assert_eq!(filter_profiles(&all, None, "").len(), all.len());
+        assert_eq!(filter_profiles(&all, None, "   ").len(), all.len());
+    }
+
+    #[test]
+    fn filter_by_category_returns_only_that_category() {
+        let all = catalog();
+        for cat in ProfileCategory::ALL {
+            let got = filter_profiles(&all, Some(cat), "");
+            let expected = all.iter().filter(|p| p.category == cat).count();
+            assert_eq!(got.len(), expected, "{}", cat.label());
+            assert!(got.iter().all(|p| p.category == cat));
+        }
+        let custom = filter_profiles(&all, Some(ProfileCategory::Custom), "");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].name, "My Desk");
+    }
+
+    #[test]
+    fn search_matches_name_and_description_case_insensitively() {
+        let all = catalog();
+        let by_name = filter_profiles(&all, None, "TOKYO");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].name, "Tokyo Night");
+        let by_desc = filter_profiles(&all, None, "nord palette");
+        assert!(by_desc.iter().any(|p| p.name == "nord"));
+        assert!(filter_profiles(&all, None, "zzz-no-match").is_empty());
+    }
+
+    #[test]
+    fn search_combines_with_category_filter() {
+        let all = catalog();
+        let got = filter_profiles(&all, Some(ProfileCategory::Hardware), "chase");
+        assert!(!got.is_empty());
+        assert!(got.iter().all(|p| p.category == ProfileCategory::Hardware));
+        assert!(filter_profiles(&all, Some(ProfileCategory::Essentials), "chase").is_empty());
+    }
+
+    #[test]
+    fn category_pills_list_all_plus_non_empty_categories_in_order() {
+        let all = catalog();
+        let pills = category_pills(&all);
+        assert_eq!(pills[0], (None, "All".to_string()));
+        let cats: Vec<ProfileCategory> = pills[1..].iter().map(|(c, _)| c.unwrap()).collect();
+        assert_eq!(cats, ProfileCategory::ALL.to_vec());
+        for (c, label) in &pills[1..] {
+            let n = all.iter().filter(|p| p.category == c.unwrap()).count();
+            assert!(label.ends_with(&format!("({n})")), "{label}");
+        }
+        let pills = category_pills(&builtin_profiles());
+        assert!(!pills
+            .iter()
+            .any(|(c, _)| *c == Some(ProfileCategory::Custom)));
+    }
+
+    #[test]
+    fn grouped_sections_cover_filtered_profiles_without_duplicates() {
+        let all = catalog();
+        for filter in std::iter::once(None).chain(ProfileCategory::ALL.into_iter().map(Some)) {
+            let visible = filter_profiles(&all, filter, "");
+            let groups = group_profiles(&visible);
+            let total: usize = groups.iter().map(|(_, g)| g.len()).sum();
+            assert_eq!(total, visible.len());
+            if let Some(cat) = filter {
+                assert!(groups.len() <= 1);
+                assert!(groups.iter().all(|(c, _)| *c == cat));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_columns_stay_between_one_and_four() {
+        assert_eq!(profile_grid_columns(200.0_f32, 12.0_f32), 1);
+        assert_eq!(profile_grid_columns(560.0_f32, 12.0_f32), 2);
+        assert_eq!(profile_grid_columns(5000.0_f32, 12.0_f32), 4);
+        let mut prev = 1;
+        let mut w = 100.0_f32;
+        while w < 3000.0_f32 {
+            let c = profile_grid_columns(w, 12.0_f32);
+            assert!((1..=4).contains(&c) && c >= prev);
+            prev = c;
+            w += 25.0_f32;
+        }
+    }
 }

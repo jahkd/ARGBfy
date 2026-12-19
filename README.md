@@ -1,6 +1,6 @@
 # ARGBfy
 
-Open-source RGB/ARGB controller for Linux and Windows. Provides a CLI, a local daemon, a desktop GUI, and a GNOME top-bar tray icon on Linux, with perceptual luminosity control and 19 built-in profiles.
+Open-source RGB/ARGB controller for Linux and Windows. Provides a CLI, a local daemon, a desktop GUI, and a GNOME top-bar tray icon on Linux, with perceptual luminosity control and 41 built-in profiles in six categories.
 
 ## Architecture Overview
 
@@ -41,15 +41,15 @@ Download the package for your architecture from [GitHub Releases](https://github
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./argbfy_1.0.3_amd64.deb
+sudo apt install ./argbfy_1.0.4_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install ./argbfy-1.0.3-1.x86_64.rpm
+sudo dnf install ./argbfy-1.0.4-1.x86_64.rpm
 
 # AppImage
-chmod +x argbfy-1.0.3-linux-x86_64.AppImage
-./argbfy-1.0.3-linux-x86_64.AppImage            # opens the GUI
-./argbfy-1.0.3-linux-x86_64.AppImage --cli list # runs the CLI
+chmod +x argbfy-1.0.4-linux-x86_64.AppImage
+./argbfy-1.0.4-linux-x86_64.AppImage            # opens the GUI
+./argbfy-1.0.4-linux-x86_64.AppImage --cli list # runs the CLI
 
 # Portable archive
 tar -xzf argbfy-linux-x86_64.tar.gz
@@ -110,7 +110,19 @@ argbfy zone resize 0 1 60                 # Resize ARGB Header 1 to 60 LEDs (sav
 argbfy version                            # Print version, git commit, and build date
 argbfy upgrade --check                    # Check GitHub Releases without installing
 argbfy upgrade                            # Interactive confirm-before-upgrade
+argbfy profiles                           # List profiles grouped by category
+argbfy profiles --category neon           # List one category
+argbfy profile init                       # Install missing built-in profiles
 ```
+
+## Profiles
+
+41 built-in profiles in six categories: Essentials (5), Solids & Accents (7), Ambient & Workspace (6), Neon & Synth (8), Nature & Sky (7), and Hardware Effects (8). User-saved profiles go in Custom.
+
+- The Profiles tab filters by category and searches names and descriptions, and shows profiles under category headers.
+- `argbfy profiles` (or `argbfy profile list`) prints profiles grouped by category; `--category <name>` limits output to one group.
+- The Linux tray lists profiles in one submenu per category under **Quick Profiles**.
+- On daemon start, missing built-in profiles are written to `~/.config/argbfy/profiles/` and saved files with a missing or legacy category (`utility`, `gradient`, `animated`) get the current category. Existing profile contents are not overwritten.
 
 ## Desktop GUI & Tray
 

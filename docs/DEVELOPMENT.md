@@ -57,7 +57,7 @@ Windows:
 - Inno Setup installer `argbfy-<version>-windows-<arch>-setup.exe` built from `packaging/windows/argbfy.iss`:
 
 ```powershell
-iscc /DAppVersion=1.0.3 /DAppArch=x86_64 /DBinDir=..\..\target\x86_64-pc-windows-msvc\release packaging\windows\argbfy.iss
+iscc /DAppVersion=1.0.4 /DAppArch=x86_64 /DBinDir=..\..\target\x86_64-pc-windows-msvc\release packaging\windows\argbfy.iss
 ```
 
 ## CI and Release (GitHub Actions)

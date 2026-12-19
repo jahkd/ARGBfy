@@ -242,3 +242,23 @@ fn updater_rejects_path_traversal_and_checksum_mismatch() {
     let ctrl = AsusAuraController::new(&dev, Box::new(handle)).unwrap();
     assert_eq!(ctrl.zones().len(), 4);
 }
+
+#[test]
+fn grouped_catalog_covers_every_profile_once() {
+    use argbfy_core::profile::{builtin_profiles, group_profiles};
+    let all = builtin_profiles();
+    let groups = group_profiles(&all);
+    let total: usize = groups.iter().map(|(_, items)| items.len()).sum();
+    assert_eq!(total, all.len());
+    assert!(all.len() >= 30);
+    let mut names: Vec<String> = groups
+        .iter()
+        .flat_map(|(_, items)| items.iter().map(|p| p.name.to_lowercase()))
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), all.len());
+    for (cat, items) in &groups {
+        assert!(items.iter().all(|p| p.category == *cat));
+    }
+}
