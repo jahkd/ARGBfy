@@ -59,3 +59,31 @@ systemctl --user daemon-reload && systemctl --user enable --now argbfy.service
 ## License
 
 MIT
+
+## Desktop GUI & GNOME top-bar status icon
+
+`argbfy-gui` adds a full desktop lighting utility plus a monochrome status icon in the Ubuntu GNOME top bar (StatusNotifierItem via Ubuntu's built-in AppIndicator support, on Wayland and X11).
+
+- `argbfy-gui --minimized` runs only the lightweight tray loop (no window, no GPU usage) and is started at login by `~/.config/autostart/argbfy-gui.desktop`.
+- `argbfy-gui` / `argbfy-gui --window` opens the desktop window (single instance: launching again raises the existing window) and makes sure the tray icon is running. Closing the window leaves the tray icon in the top bar.
+
+Tray menu: **Open ARGBfy**, active profile / luminosity status, **Quick Profiles** (Dark Zero and motherboard-default first, then all built-in and custom profiles, with the active one checked), **Luminosity** (100%, 75%, 50%, 25%, 10%, 0% (Off)), **Lights Off (Dark Zero)**, **Reload Controllers**, **Quit**.
+
+Desktop window tabs:
+
+1. **Lighting Studio** — target all controllers, one controller, or one zone/header; Solid Color (RGB/HSV picker, hex input, quick swatches); Custom Gradient builder (2–6 stops, reorder, live preview bar, save as profile); Hardware Effects populated from the controller's real modes with an optional mode color (apply or save as profile).
+2. **Profiles** — swatch grid of built-in and custom profiles with category filters (All / Utility / Gradients / Hardware Animated / Custom), Apply at the current luminosity, Set as Startup Profile, and Delete for custom profiles.
+3. **Devices & Zones** — controller details (vendor, model, VID:PID, driver, firmware, HID path, total LEDs) and per-zone LED count resizing within each zone's min/max, with Apply & Save, plus Refresh / Rescan.
+4. **Settings & System** — default luminosity and curve, startup profile (saved to `config.toml` and `argbfy.service`), WLED network endpoints, autostart-minimized-to-tray toggle, daemon status and udev rules viewer.
+
+The sidebar shows a live connection badge (daemon vs direct HID), the controller count and the active profile. The header has a global luminosity slider (0–100%), a Perceptual gamma 2.2 / Linear toggle, and a Lights Off button. The GUI talks to the `argbfy` daemon over `$XDG_RUNTIME_DIR/argbfy.sock` and falls back to direct HID access if the daemon is not running.
+
+### Install desktop integration
+
+```bash
+cargo build --release
+install -Dm755 target/release/argbfy ~/.local/bin/argbfy
+install -Dm755 target/release/argbfy-gui ~/.local/bin/argbfy-gui
+./scripts/install-desktop.sh   # icons, app launcher, login autostart
+argbfy-gui --minimized &
+```

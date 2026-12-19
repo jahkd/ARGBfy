@@ -1,0 +1,1313 @@
+//! ARGBfy desktop utility window (eframe/egui).
+
+use crate::backend::{Backend, Outcome, Status, Target};
+use crate::icons::window_icon_rgba;
+use argbfy_core::color::{interpolate_palette, LuminosityCurve, Rgb};
+use argbfy_core::config::AppConfig;
+use argbfy_core::drivers::DriverRegistry;
+use argbfy_core::profile::{
+    delete_profile, is_builtin, list_profiles, save_profile_to, Profile, ProfileCategory,
+    ProfileEffect,
+};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+const ACCENT: Color32 = Color32::from_rgb(0x7c, 0x5c, 0xff);
+const PANEL: Color32 = Color32::from_rgb(0x14, 0x16, 0x22);
+const CARD: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x2e);
+const MUTED: Color32 = Color32::from_rgb(0x8b, 0x90, 0xa8);
+
+const QUICK_SWATCHES: &[&str] = &[
+    "#FFFFFF", "#FFCC88", "#FF0000", "#FF4500", "#FFD000", "#00FF41", "#00D4FF", "#0066FF",
+    "#7B2CBF", "#FF0099", "#440000",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Studio,
+    Profiles,
+    Devices,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StudioMode {
+    Solid,
+    Gradient,
+    Hardware,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileFilter {
+    All,
+    Utility,
+    Gradients,
+    Animated,
+    Custom,
+}
+
+pub struct ArgbfyApp {
+    backend: Backend,
+    status: Status,
+    profiles: Vec<Profile>,
+    tab: Tab,
+    target: Target,
+    studio_mode: StudioMode,
+    solid: Color32,
+    hex_input: String,
+    stops: Vec<Color32>,
+    cycle_leds: usize,
+    gradient_name: String,
+    hw_mode: Option<String>,
+    hw_color: Color32,
+    hw_use_color: bool,
+    hw_name: String,
+    luminosity: u8,
+    curve: LuminosityCurve,
+    lum_dragging: bool,
+    last_lum_sent: Instant,
+    filter: ProfileFilter,
+    zone_edits: Vec<Vec<usize>>,
+    cfg_default_lum: u8,
+    cfg_curve: LuminosityCurve,
+    startup_profile: String,
+    wled_new: String,
+    autostart: bool,
+    message: Option<(String, bool, Instant)>,
+    raise_rx: Option<Receiver<()>>,
+    last_refresh: Instant,
+}
+
+fn c32(c: Rgb) -> Color32 {
+    Color32::from_rgb(c.r, c.g, c.b)
+}
+
+fn rgb(c: Color32) -> Rgb {
+    Rgb::new(c.r(), c.g(), c.b())
+}
+
+fn autostart_path() -> PathBuf {
+    dirs_config_home()
+        .join("autostart")
+        .join("argbfy-gui.desktop")
+}
+
+fn dirs_config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
+}
+
+pub fn autostart_enabled() -> bool {
+    match std::fs::read_to_string(autostart_path()) {
+        Ok(s) => !s.contains("X-GNOME-Autostart-enabled=false") && !s.contains("Hidden=true"),
+        Err(_) => false,
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
+    let path = autostart_path();
+    if enabled {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "argbfy-gui".into());
+        std::fs::write(
+            &path,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=ARGBfy Tray\nComment=ARGBfy status icon (starts minimized to the top bar)\nExec={exe} --minimized\nIcon=argbfy\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+            ),
+        )
+    } else if path.exists() {
+        std::fs::remove_file(path)
+    } else {
+        Ok(())
+    }
+}
+
+impl ArgbfyApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, raise_rx: Option<Receiver<()>>) -> Self {
+        apply_theme(&cc.egui_ctx);
+        let mut backend = Backend::new();
+        let status = backend.status();
+        let status_curve = status.curve;
+        let cfg = AppConfig::load();
+        let zone_edits = status
+            .devices
+            .iter()
+            .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
+            .collect();
+        let luminosity = status.luminosity;
+        Self {
+            backend,
+            status,
+            profiles: list_profiles(),
+            tab: Tab::Studio,
+            target: Target::All,
+            studio_mode: StudioMode::Solid,
+            solid: Color32::from_rgb(0x00, 0xd4, 0xff),
+            hex_input: "#00D4FF".into(),
+            stops: vec![
+                Color32::from_rgb(0xff, 0x00, 0x99),
+                Color32::from_rgb(0x00, 0xf0, 0xff),
+                Color32::from_rgb(0x9d, 0x00, 0xff),
+            ],
+            cycle_leds: 16,
+            gradient_name: "my-gradient".into(),
+            hw_mode: None,
+            hw_color: Color32::from_rgb(0x00, 0x66, 0xff),
+            hw_use_color: true,
+            hw_name: "my-effect".into(),
+            luminosity,
+            curve: status_curve,
+            lum_dragging: false,
+            last_lum_sent: Instant::now(),
+            filter: ProfileFilter::All,
+            zone_edits,
+            cfg_default_lum: cfg.default_luminosity,
+            cfg_curve: cfg.luminosity_curve,
+            startup_profile: cfg
+                .startup_profile
+                .clone()
+                .unwrap_or_else(|| "Dark Zero".into()),
+            wled_new: String::new(),
+            autostart: autostart_enabled(),
+            message: None,
+            raise_rx,
+            last_refresh: Instant::now(),
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.status = self.backend.status();
+        self.profiles = list_profiles();
+        if !self.lum_dragging {
+            self.luminosity = self.status.luminosity;
+        }
+        if self.zone_edits.len() != self.status.devices.len() {
+            self.zone_edits = self
+                .status
+                .devices
+                .iter()
+                .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
+                .collect();
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    fn report(&mut self, result: Result<Outcome, String>) {
+        match result {
+            Ok(o) => {
+                let text = if o.warnings.is_empty() {
+                    o.message
+                } else {
+                    format!("{} — {}", o.message, o.warnings.join("; "))
+                };
+                self.message = Some((text, false, Instant::now()));
+            }
+            Err(e) => self.message = Some((e, true, Instant::now())),
+        }
+        self.refresh();
+    }
+
+    fn info(&mut self, msg: impl Into<String>) {
+        self.message = Some((msg.into(), false, Instant::now()));
+    }
+
+    fn error(&mut self, msg: impl Into<String>) {
+        self.message = Some((msg.into(), true, Instant::now()));
+    }
+
+    fn target_label(&self) -> String {
+        match self.target {
+            Target::All => "All controllers".into(),
+            Target::Device(d) => self
+                .status
+                .devices
+                .get(d)
+                .map(|s| format!("[{d}] {}", s.info.name))
+                .unwrap_or_else(|| format!("Controller {d}")),
+            Target::Zone(d, z) => self
+                .status
+                .devices
+                .get(d)
+                .and_then(|s| s.zones.get(z))
+                .map(|zn| format!("[{d}] {}", zn.name))
+                .unwrap_or_else(|| format!("Controller {d} zone {z}")),
+        }
+    }
+
+    fn modes_for_target(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        for (i, d) in self.status.devices.iter().enumerate() {
+            if self.target.device().is_some_and(|t| t != i) {
+                continue;
+            }
+            for m in &d.modes {
+                if let Some(existing) = out.iter_mut().find(|(n, _)| *n == m.name) {
+                    existing.1 |= m.capabilities.mode_specific_color;
+                } else {
+                    out.push((m.name.clone(), m.capabilities.mode_specific_color));
+                }
+            }
+        }
+        out
+    }
+
+    // ---------- panels ----------
+
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav")
+            .exact_width(230.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(16.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                    paint_ring(ui.painter(), rect);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("ARGBfy").size(22.0).strong());
+                        ui.label(RichText::new("RGB / ARGB utility").size(11.0).color(MUTED));
+                    });
+                });
+                ui.add_space(14.0);
+
+                let (badge, color) = if self.status.daemon {
+                    ("● Daemon connected", Color32::from_rgb(0x3d, 0xdc, 0x84))
+                } else {
+                    ("● Direct HID", Color32::from_rgb(0xff, 0xb0, 0x20))
+                };
+                ui.label(RichText::new(badge).color(color).size(13.0));
+                ui.label(
+                    RichText::new(format!(
+                        "{} controller{}",
+                        self.status.devices.len(),
+                        if self.status.devices.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ))
+                    .color(MUTED),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Active: {}",
+                        self.status.active_profile.as_deref().unwrap_or("—")
+                    ))
+                    .color(MUTED),
+                );
+                ui.add_space(16.0);
+
+                for (tab, label) in [
+                    (Tab::Studio, "Lighting Studio"),
+                    (Tab::Profiles, "Profiles"),
+                    (Tab::Devices, "Devices & Zones"),
+                    (Tab::Settings, "Settings & System"),
+                ] {
+                    let selected = self.tab == tab;
+                    let text = RichText::new(label).size(15.0).color(if selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(0xc0, 0xc4, 0xd6)
+                    });
+                    let btn = egui::Button::new(text)
+                        .fill(if selected {
+                            ACCENT.gamma_multiply(0.55)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .min_size(egui::vec2(198.0, 34.0));
+                    if ui.add(btn).clicked() {
+                        self.tab = tab;
+                    }
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .color(MUTED)
+                            .size(11.0),
+                    );
+                    if let Some((msg, is_err, at)) = &self.message {
+                        if at.elapsed() < Duration::from_secs(8) {
+                            ui.label(RichText::new(msg).size(12.0).color(if *is_err {
+                                Color32::from_rgb(0xff, 0x6b, 0x6b)
+                            } else {
+                                Color32::from_rgb(0x9b, 0xe7, 0xb4)
+                            }));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(18, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Luminosity").strong());
+                    let slider = ui.add(
+                        egui::Slider::new(&mut self.luminosity, 0..=100)
+                            .suffix("%")
+                            .trailing_fill(true),
+                    );
+                    if slider.dragged() {
+                        self.lum_dragging = true;
+                    }
+                    let released = slider.drag_stopped() || (slider.changed() && !slider.dragged());
+                    let live = slider.changed()
+                        && slider.dragged()
+                        && self.last_lum_sent.elapsed() > Duration::from_millis(120);
+                    if released || live {
+                        let r = self.backend.set_luminosity(self.luminosity, self.curve);
+                        self.last_lum_sent = Instant::now();
+                        if released {
+                            self.lum_dragging = false;
+                        }
+                        if let Err(e) = r {
+                            self.error(e);
+                        } else if released {
+                            self.refresh();
+                        }
+                    }
+                    ui.separator();
+                    let mut perceptual = self.curve == LuminosityCurve::Perceptual;
+                    if ui
+                        .selectable_label(perceptual, "Perceptual gamma 2.2")
+                        .clicked()
+                    {
+                        perceptual = true;
+                        self.curve = LuminosityCurve::Perceptual;
+                    }
+                    if ui.selectable_label(!perceptual, "Linear").clicked() {
+                        self.curve = LuminosityCurve::Linear;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Lights Off").color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x2a, 0x2d, 0x3d)),
+                            )
+                            .clicked()
+                        {
+                            let r = self.backend.apply_profile(
+                                "Dark Zero",
+                                None,
+                                self.curve,
+                                Target::All,
+                            );
+                            self.report(r);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn studio(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Lighting Studio");
+        ui.label(
+            RichText::new(
+                "Configure colors, gradients and hardware effects per controller or per zone.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Target").strong());
+            let current = self.target_label();
+            egui::ComboBox::from_id_salt("target")
+                .selected_text(current)
+                .width(320.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.target, Target::All, "All controllers");
+                    for (di, d) in self.status.devices.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.target,
+                            Target::Device(di),
+                            format!("[{di}] {}", d.info.name),
+                        );
+                        for (zi, z) in d.zones.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.target,
+                                Target::Zone(di, zi),
+                                format!("      ↳ {} ({} LEDs)", z.name, z.leds_count),
+                            );
+                        }
+                    }
+                });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.studio_mode, StudioMode::Solid, "Solid Color");
+            ui.selectable_value(
+                &mut self.studio_mode,
+                StudioMode::Gradient,
+                "Custom Gradient",
+            );
+            ui.selectable_value(
+                &mut self.studio_mode,
+                StudioMode::Hardware,
+                "Hardware Effects",
+            );
+        });
+        ui.add_space(8.0);
+
+        match self.studio_mode {
+            StudioMode::Solid => self.studio_solid(ui),
+            StudioMode::Gradient => self.studio_gradient(ui),
+            StudioMode::Hardware => self.studio_hardware(ui),
+        }
+    }
+
+    fn studio_solid(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Color picker").strong());
+                    if ui.color_edit_button_srgba(&mut self.solid).changed() {
+                        self.hex_input = rgb(self.solid).to_hex();
+                    }
+                });
+                ui.add_space(20.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Hex (#RRGGBB)").strong());
+                    let resp = ui
+                        .add(egui::TextEdit::singleline(&mut self.hex_input).desired_width(110.0));
+                    if resp.changed() {
+                        if let Ok(c) = self.hex_input.parse::<Rgb>() {
+                            self.solid = c32(c);
+                        }
+                    }
+                    let c = rgb(self.solid);
+                    let hsv = c.to_hsv();
+                    ui.label(
+                        RichText::new(format!(
+                            "RGB {}, {}, {}   HSV {:.0}°, {:.0}%, {:.0}%",
+                            c.r,
+                            c.g,
+                            c.b,
+                            hsv.h,
+                            hsv.s * 100.0,
+                            hsv.v * 100.0
+                        ))
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Quick swatches").strong());
+            ui.horizontal_wrapped(|ui| {
+                for s in QUICK_SWATCHES {
+                    let c: Rgb = s.parse().unwrap();
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 6.0, c32(c));
+                    ui.painter().rect_stroke(
+                        rect,
+                        6.0,
+                        Stroke::new(1.0, Color32::from_gray(70)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if resp.on_hover_text(*s).clicked() {
+                        self.solid = c32(c);
+                        self.hex_input = c.to_hex();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Apply color").color(Color32::WHITE))
+                        .fill(ACCENT),
+                )
+                .clicked()
+            {
+                let r = self.backend.set_color(
+                    rgb(self.solid),
+                    self.luminosity,
+                    self.curve,
+                    self.target,
+                );
+                self.report(r);
+            }
+        });
+    }
+
+    fn studio_gradient(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.label(RichText::new("Gradient stops (2–6)").strong());
+            let mut remove: Option<usize> = None;
+            let mut swap: Option<(usize, usize)> = None;
+            let len = self.stops.len();
+            for i in 0..len {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Stop {}", i + 1));
+                    ui.color_edit_button_srgba(&mut self.stops[i]);
+                    ui.label(
+                        RichText::new(rgb(self.stops[i]).to_hex())
+                            .monospace()
+                            .color(MUTED),
+                    );
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("◀"))
+                        .on_hover_text("Move left")
+                        .clicked()
+                    {
+                        swap = Some((i, i - 1));
+                    }
+                    if ui
+                        .add_enabled(i + 1 < len, egui::Button::new("▶"))
+                        .on_hover_text("Move right")
+                        .clicked()
+                    {
+                        swap = Some((i, i + 1));
+                    }
+                    if ui
+                        .add_enabled(len > 2, egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some((a, b)) = swap {
+                self.stops.swap(a, b);
+            }
+            if let Some(i) = remove {
+                self.stops.remove(i);
+            }
+            if ui
+                .add_enabled(self.stops.len() < 6, egui::Button::new("+ Add stop"))
+                .clicked()
+            {
+                let last = *self.stops.last().unwrap_or(&Color32::WHITE);
+                self.stops.push(last);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Cycle length (LEDs)");
+                ui.add(egui::Slider::new(&mut self.cycle_leds, 2..=120));
+            });
+            let palette: Vec<Rgb> = self.stops.iter().map(|c| rgb(*c)).collect();
+            let preview = interpolate_palette(&palette, 96, self.cycle_leds);
+            gradient_bar(ui, &preview, 26.0);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Apply gradient").color(Color32::WHITE))
+                            .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    let r = self.backend.apply_gradient(
+                        &palette,
+                        self.cycle_leds,
+                        self.luminosity,
+                        self.curve,
+                        self.target,
+                    );
+                    self.report(r);
+                }
+                ui.separator();
+                ui.label("Save as profile");
+                ui.add(egui::TextEdit::singleline(&mut self.gradient_name).desired_width(150.0));
+                if ui.button("Save").clicked() {
+                    let name = self.gradient_name.trim().to_string();
+                    if name.is_empty() || name.contains('/') {
+                        self.error("enter a valid profile name");
+                    } else {
+                        let p = Profile {
+                            name: name.clone(),
+                            category: ProfileCategory::Custom,
+                            description: format!("Custom gradient ({} stops)", palette.len()),
+                            effect: ProfileEffect::Gradient {
+                                palette: palette.clone(),
+                                cycle_leds: self.cycle_leds,
+                            },
+                            luminosity: 100,
+                        };
+                        match save_profile_to(&AppConfig::profiles_dir(), &p) {
+                            Ok(path) => {
+                                self.profiles = list_profiles();
+                                self.info(format!("Saved profile '{name}' to {}", path.display()));
+                            }
+                            Err(e) => self.error(e.to_string()),
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn studio_hardware(&mut self, ui: &mut egui::Ui) {
+        let modes = self.modes_for_target();
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("Hardware effects reported by the selected controller(s)").strong(),
+            );
+            if modes.is_empty() {
+                ui.label(RichText::new("No controllers detected.").color(MUTED));
+                return;
+            }
+            if self
+                .hw_mode
+                .as_ref()
+                .is_none_or(|m| !modes.iter().any(|(n, _)| n == m))
+            {
+                self.hw_mode = modes.first().map(|(n, _)| n.clone());
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (name, _) in &modes {
+                    let selected = self.hw_mode.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(selected, name).clicked() {
+                        self.hw_mode = Some(name.clone());
+                    }
+                }
+            });
+            let supports_color = self
+                .hw_mode
+                .as_ref()
+                .and_then(|m| modes.iter().find(|(n, _)| n == m))
+                .map(|(_, c)| *c)
+                .unwrap_or(false);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(supports_color, |ui| {
+                    ui.checkbox(&mut self.hw_use_color, "Mode color");
+                    ui.color_edit_button_srgba(&mut self.hw_color);
+                });
+                if !supports_color {
+                    ui.label(
+                        RichText::new("(this effect has fixed colors)")
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Apply effect").color(Color32::WHITE))
+                            .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    if let Some(mode) = self.hw_mode.clone() {
+                        let color = if supports_color && self.hw_use_color {
+                            Some(rgb(self.hw_color))
+                        } else {
+                            None
+                        };
+                        let r = self.backend.set_mode(
+                            &mode,
+                            color,
+                            Some(self.luminosity),
+                            self.target.device(),
+                        );
+                        self.report(r);
+                    }
+                }
+                ui.separator();
+                ui.label("Save as profile");
+                ui.add(egui::TextEdit::singleline(&mut self.hw_name).desired_width(150.0));
+                if ui.button("Save").clicked() {
+                    if let Some(mode) = self.hw_mode.clone() {
+                        let name = self.hw_name.trim().to_string();
+                        if name.is_empty() || name.contains('/') {
+                            self.error("enter a valid profile name");
+                        } else {
+                            let p = Profile {
+                                name: name.clone(),
+                                category: ProfileCategory::Custom,
+                                description: format!("Hardware effect '{mode}'"),
+                                effect: ProfileEffect::HardwareMode {
+                                    mode,
+                                    color: if supports_color && self.hw_use_color {
+                                        Some(rgb(self.hw_color))
+                                    } else {
+                                        None
+                                    },
+                                },
+                                luminosity: 100,
+                            };
+                            match save_profile_to(&AppConfig::profiles_dir(), &p) {
+                                Ok(_) => {
+                                    self.profiles = list_profiles();
+                                    self.info(format!("Saved profile '{name}'"));
+                                }
+                                Err(e) => self.error(e.to_string()),
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn profiles_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Profiles");
+        ui.horizontal(|ui| {
+            for (f, label) in [
+                (ProfileFilter::All, "All"),
+                (ProfileFilter::Utility, "Utility"),
+                (ProfileFilter::Gradients, "Gradients"),
+                (ProfileFilter::Animated, "Hardware Animated"),
+                (ProfileFilter::Custom, "Custom"),
+            ] {
+                ui.selectable_value(&mut self.filter, f, label);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Reload list").clicked() {
+                    self.profiles = list_profiles();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let startup = AppConfig::load()
+            .startup_profile
+            .unwrap_or_else(|| "Dark Zero".into());
+        let profiles = self.profiles.clone();
+        let mut action: Option<(u8, String)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for p in &profiles {
+                    let custom = !is_builtin(&p.name) || p.category == ProfileCategory::Custom;
+                    let visible = match self.filter {
+                        ProfileFilter::All => true,
+                        ProfileFilter::Utility => p.category == ProfileCategory::Utility,
+                        ProfileFilter::Gradients => p.category == ProfileCategory::Gradient,
+                        ProfileFilter::Animated => p.category == ProfileCategory::Animated,
+                        ProfileFilter::Custom => custom,
+                    };
+                    if !visible {
+                        continue;
+                    }
+                    let active = self
+                        .status
+                        .active_profile
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+                    egui::Frame::new()
+                        .fill(CARD)
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .stroke(Stroke::new(
+                            if active { 2.0 } else { 1.0 },
+                            if active {
+                                ACCENT
+                            } else {
+                                Color32::from_gray(45)
+                            },
+                        ))
+                        .show(ui, |ui| {
+                            ui.set_width(210.0);
+                            ui.set_min_height(120.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&p.name).strong().size(15.0));
+                                if startup.eq_ignore_ascii_case(&p.name) {
+                                    ui.label(RichText::new("startup").size(10.0).color(ACCENT));
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!("{:?}", p.category).to_lowercase())
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                            let preview = p.preview_palette();
+                            let samples = if preview.len() == 1 {
+                                vec![preview[0]; 32]
+                            } else {
+                                interpolate_palette(&preview, 48, 24)
+                            };
+                            gradient_bar(ui, &samples, 18.0);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Apply").clicked() {
+                                    action = Some((0, p.name.clone()));
+                                }
+                                if ui.small_button("Set startup").clicked() {
+                                    action = Some((1, p.name.clone()));
+                                }
+                                if custom && ui.small_button("Delete").clicked() {
+                                    action = Some((2, p.name.clone()));
+                                }
+                            });
+                        });
+                }
+            });
+        });
+        if let Some((kind, name)) = action {
+            match kind {
+                0 => {
+                    let r = self.backend.apply_profile(
+                        &name,
+                        Some(self.luminosity),
+                        self.curve,
+                        self.target,
+                    );
+                    self.report(r);
+                }
+                1 => match set_startup_profile(&name) {
+                    Ok(msg) => {
+                        self.startup_profile = name.clone();
+                        self.info(msg);
+                    }
+                    Err(e) => self.error(e),
+                },
+                _ => match delete_profile(&name) {
+                    Ok(_) => {
+                        self.profiles = list_profiles();
+                        self.info(format!("Deleted profile '{name}'"));
+                    }
+                    Err(e) => self.error(e.to_string()),
+                },
+            }
+        }
+    }
+
+    fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Devices & Zones");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh / Rescan").clicked() {
+                    let r = self.backend.reload();
+                    self.zone_edits.clear();
+                    self.report(r);
+                    self.zone_edits = self
+                        .status
+                        .devices
+                        .iter()
+                        .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
+                        .collect();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if self.status.devices.is_empty() {
+            ui.label("No supported controllers detected.");
+            return;
+        }
+        let devices = self.status.devices.clone();
+        if self.zone_edits.len() != devices.len() {
+            self.zone_edits = devices
+                .iter()
+                .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
+                .collect();
+        }
+        let mut pending: Option<(usize, usize, usize)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (di, d) in devices.iter().enumerate() {
+                egui::Frame::new()
+                    .fill(CARD)
+                    .corner_radius(10.0)
+                    .inner_margin(14.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("[{di}] {}", d.info.name))
+                                .size(17.0)
+                                .strong(),
+                        );
+                        egui::Grid::new(("devgrid", di))
+                            .num_columns(4)
+                            .spacing([18.0, 4.0])
+                            .show(ui, |ui| {
+                                kv(ui, "Vendor", &d.info.vendor);
+                                kv(ui, "Model", &d.info.name);
+                                ui.end_row();
+                                kv(
+                                    ui,
+                                    "VID:PID",
+                                    &format!("{:04x}:{:04x}", d.info.vendor_id, d.info.product_id),
+                                );
+                                kv(ui, "Driver", &d.info.driver);
+                                ui.end_row();
+                                kv(
+                                    ui,
+                                    "Firmware",
+                                    if d.info.firmware.is_empty() {
+                                        "—"
+                                    } else {
+                                        &d.info.firmware
+                                    },
+                                );
+                                kv(ui, "Location", &d.info.location);
+                                ui.end_row();
+                                kv(ui, "Serial", &d.info.serial);
+                                kv(ui, "Total LEDs", &d.total_leds.to_string());
+                                ui.end_row();
+                            });
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Zones").strong());
+                        for (zi, z) in d.zones.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{zi}. {}", z.name));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} LEDs · range {}..={}",
+                                        z.leds_count, z.leds_min, z.leds_max
+                                    ))
+                                    .color(MUTED)
+                                    .size(12.0),
+                                );
+                                if z.is_resizable() {
+                                    let edit = &mut self.zone_edits[di][zi];
+                                    let max = z.leds_max.min(u32::MAX as usize) as u32;
+                                    let mut v = *edit as u32;
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut v)
+                                                .range(z.leds_min as u32..=max)
+                                                .speed(1),
+                                        )
+                                        .changed()
+                                    {
+                                        *edit = v as usize;
+                                    }
+                                    ui.add(
+                                        egui::Slider::new(edit, z.leds_min..=z.leds_max)
+                                            .show_value(false),
+                                    );
+                                    if ui.button("Apply & Save").clicked() {
+                                        pending = Some((di, zi, *edit));
+                                    }
+                                } else {
+                                    ui.label(RichText::new("fixed").color(MUTED).size(12.0));
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(10.0);
+            }
+        });
+        if let Some((d, z, size)) = pending {
+            let r = self.backend.resize_zone(d, z, size);
+            self.report(r);
+        }
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings & System");
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card(ui, |ui| {
+                ui.label(RichText::new("Defaults").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Default luminosity");
+                    ui.add(egui::Slider::new(&mut self.cfg_default_lum, 0..=100).suffix("%"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Luminosity curve");
+                    ui.selectable_value(&mut self.cfg_curve, LuminosityCurve::Perceptual, "Perceptual gamma 2.2");
+                    ui.selectable_value(&mut self.cfg_curve, LuminosityCurve::Linear, "Linear");
+                });
+                if ui.button("Save defaults").clicked() {
+                    let mut cfg = AppConfig::load();
+                    cfg.default_luminosity = self.cfg_default_lum;
+                    cfg.luminosity_curve = self.cfg_curve;
+                    match cfg.save() {
+                        Ok(()) => {
+                            self.curve = self.cfg_curve;
+                            self.info("Saved defaults to config.toml");
+                        }
+                        Err(e) => self.error(e.to_string()),
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Startup profile").strong());
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("startup")
+                        .selected_text(self.startup_profile.clone())
+                        .show_ui(ui, |ui| {
+                            for p in &self.profiles {
+                                ui.selectable_value(&mut self.startup_profile, p.name.clone(), &p.name);
+                            }
+                        });
+                    if ui.button("Set startup profile").clicked() {
+                        let name = self.startup_profile.clone();
+                        match set_startup_profile(&name) {
+                            Ok(m) => self.info(m),
+                            Err(e) => self.error(e),
+                        }
+                    }
+                });
+                ui.label(RichText::new("Saved to config.toml and the argbfy.service user unit (used on next daemon start).").color(MUTED).size(12.0));
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("WLED network endpoints").strong());
+                let cfg = AppConfig::load();
+                let mut remove: Option<usize> = None;
+                for (i, ep) in cfg.wled_endpoints.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(ep);
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if cfg.wled_endpoints.is_empty() {
+                    ui.label(RichText::new("No WLED endpoints configured.").color(MUTED));
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.wled_new).hint_text("192.168.1.50 or wled.local").desired_width(220.0));
+                    if ui.button("Add").clicked() {
+                        let host = self.wled_new.trim().to_string();
+                        if !host.is_empty() {
+                            let mut cfg = AppConfig::load();
+                            if !cfg.wled_endpoints.contains(&host) {
+                                cfg.wled_endpoints.push(host);
+                            }
+                            let _ = cfg.save();
+                            self.wled_new.clear();
+                            let r = self.backend.reload();
+                            self.report(r);
+                        }
+                    }
+                });
+                if let Some(i) = remove {
+                    let mut cfg = AppConfig::load();
+                    if i < cfg.wled_endpoints.len() {
+                        cfg.wled_endpoints.remove(i);
+                        let _ = cfg.save();
+                        let r = self.backend.reload();
+                        self.report(r);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Desktop integration").strong());
+                let mut auto = self.autostart;
+                if ui.checkbox(&mut auto, "Start ARGBfy minimized to the top-bar tray on login").changed() {
+                    match set_autostart(auto) {
+                        Ok(()) => {
+                            self.autostart = auto;
+                            self.info(if auto { "Autostart enabled" } else { "Autostart disabled" });
+                        }
+                        Err(e) => self.error(e.to_string()),
+                    }
+                }
+                ui.label(RichText::new(autostart_path().display().to_string()).color(MUTED).size(12.0).monospace());
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Daemon & permissions").strong());
+                ui.label(format!(
+                    "Daemon: {}  ·  socket {}",
+                    if self.status.daemon { "connected" } else { "not running (direct HID)" },
+                    AppConfig::default_socket_path().display()
+                ));
+                let svc = std::process::Command::new("systemctl")
+                    .args(["--user", "is-active", "argbfy.service"])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                ui.label(format!("argbfy.service: {svc}"));
+                let rules = PathBuf::from("/etc/udev/rules.d/60-argbfy.rules");
+                ui.label(format!(
+                    "udev rules: {} ({})",
+                    rules.display(),
+                    if rules.exists() { "installed" } else { "not installed" }
+                ));
+                egui::CollapsingHeader::new("View udev rules for supported controllers").show(ui, |ui| {
+                    let text = if rules.exists() {
+                        std::fs::read_to_string(&rules).unwrap_or_default()
+                    } else {
+                        DriverRegistry::new().generate_udev_rules()
+                    };
+                    egui::ScrollArea::vertical().max_height(220.0).id_salt("udev").show(ui, |ui| {
+                        ui.label(RichText::new(text).monospace().size(11.0));
+                    });
+                });
+            });
+        });
+    }
+}
+
+/// Persist the startup profile in config.toml and update argbfy.service ExecStart if present.
+pub fn set_startup_profile(name: &str) -> Result<String, String> {
+    let mut cfg = AppConfig::load();
+    cfg.startup_profile = Some(name.to_string());
+    cfg.save().map_err(|e| e.to_string())?;
+    let unit = dirs_config_home().join("systemd/user/argbfy.service");
+    let mut note = String::new();
+    if unit.exists() {
+        let text = std::fs::read_to_string(&unit).map_err(|e| e.to_string())?;
+        let mut changed = false;
+        let new_text: Vec<String> = text
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("ExecStart=") {
+                    changed = true;
+                    let (prefix, rest) = line.split_once(" daemon").unwrap_or((line, ""));
+                    let bin = rest
+                        .split_whitespace()
+                        .position(|t| t == "--socket")
+                        .map(|_| String::new())
+                        .unwrap_or_default();
+                    let _ = bin;
+                    format!("{prefix} daemon --profile \"{name}\"")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        if changed {
+            std::fs::write(&unit, new_text.join("\n") + "\n").map_err(|e| e.to_string())?;
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            note = " and argbfy.service".into();
+        }
+    }
+    Ok(format!(
+        "Startup profile set to '{name}' in config.toml{note}"
+    ))
+}
+
+fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
+    ui.label(RichText::new(k).color(MUTED));
+    ui.label(v);
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(10.0)
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn gradient_bar(ui: &mut egui::Ui, colors: &[Rgb], height: f32) {
+    let width = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if colors.is_empty() {
+        return;
+    }
+    let n = colors.len();
+    let w = rect.width() / n as f32;
+    for (i, c) in colors.iter().enumerate() {
+        let x0 = rect.left() + i as f32 * w;
+        let r = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top()),
+            egui::pos2(x0 + w + 0.6, rect.bottom()),
+        );
+        ui.painter().rect_filled(r, 0.0, c32(*c));
+    }
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_gray(60)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_ring(p: &egui::Painter, rect: egui::Rect) {
+    let c = rect.center();
+    let colors = [
+        Color32::from_rgb(0xff, 0x2d, 0x95),
+        Color32::from_rgb(0xff, 0xb0, 0x20),
+        Color32::from_rgb(0x2e, 0xe6, 0x8a),
+        Color32::from_rgb(0x22, 0xc3, 0xff),
+        Color32::from_rgb(0x8a, 0x4d, 0xff),
+        Color32::from_rgb(0xc4, 0x4d, 0xff),
+    ];
+    let radius = rect.width() * 0.36;
+    for (i, col) in colors.iter().enumerate() {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 6.0;
+        p.circle_filled(c + egui::vec2(a.cos(), a.sin()) * radius, 3.2, *col);
+    }
+    p.circle_stroke(c, radius * 0.75, Stroke::new(1.5, Color32::from_gray(200)));
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(0x0e, 0x10, 0x18);
+    visuals.window_fill = PANEL;
+    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
+    visuals.widgets.inactive.corner_radius = 6.0.into();
+    visuals.widgets.hovered.corner_radius = 6.0.into();
+    visuals.widgets.active.corner_radius = 6.0.into();
+    ctx.set_visuals(visuals);
+}
+
+impl eframe::App for ArgbfyApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.raise_rx {
+            if rx.try_iter().count() > 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        if self.last_refresh.elapsed() > Duration::from_secs(3) {
+            self.refresh();
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+
+        self.sidebar(ctx);
+        self.header(ctx);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x0e, 0x10, 0x18))
+                    .inner_margin(18.0),
+            )
+            .show(ctx, |ui| match self.tab {
+                Tab::Studio => self.studio(ui),
+                Tab::Profiles => self.profiles_tab(ui),
+                Tab::Devices => self.devices_tab(ui),
+                Tab::Settings => self.settings_tab(ui),
+            });
+    }
+}
+
+pub fn run_window(raise_rx: Receiver<()>) -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ARGBfy")
+        .with_app_id("argbfy")
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([900.0, 600.0]);
+    if let Some((rgba, w, h)) = window_icon_rgba() {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        });
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ARGBfy",
+        options,
+        Box::new(move |cc| Ok(Box::new(ArgbfyApp::new(cc, Some(raise_rx))))),
+    )
+    .map_err(|e| e.to_string())
+}
