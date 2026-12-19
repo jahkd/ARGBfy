@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/argbfy-core",
+    "crates/argbfy-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Jahanzaib Durrani <me@jahanzaibdurrani.com>"]
+repository = "https://github.com/jahkd/ARGBfy"
+description = "Standalone multi-vendor RGB/ARGB hardware controller with luminosity control and profiles"
+
+[workspace.dependencies]
+argbfy-core = { path = "crates/argbfy-core" }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["json"] }

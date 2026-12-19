@@ -1,0 +1,543 @@
+//! Lighting profiles, built-in 19-profile catalog, luminosity scaling, and hardware application.
+
+use crate::color::{interpolate_palette, scale_colors, LuminosityCurve, Rgb};
+use crate::config::AppConfig;
+use crate::controller::{ControllerError, Result, RgbController};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileCategory {
+    Utility,
+    Gradient,
+    Animated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProfileEffect {
+    /// Solid color pushed to every LED in Direct mode.
+    Solid { color: Rgb },
+    /// Smooth cyclic gradient across palette pushed in Direct mode.
+    Gradient {
+        palette: Vec<Rgb>,
+        #[serde(default = "default_cycle_leds")]
+        cycle_leds: usize,
+    },
+    /// Native controller hardware effect (e.g. Rainbow, Spectrum Cycle, Breathing).
+    HardwareMode {
+        mode: String,
+        #[serde(default)]
+        color: Option<Rgb>,
+    },
+}
+
+fn default_cycle_leds() -> usize {
+    16
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub category: ProfileCategory,
+    pub description: String,
+    pub effect: ProfileEffect,
+    /// Optional baked luminosity percentage (default 100).
+    #[serde(default = "default_profile_lum")]
+    pub luminosity: u8,
+}
+
+fn default_profile_lum() -> u8 {
+    100
+}
+
+impl Profile {
+    /// Returns true if this profile can be luminosity-scaled in software.
+    pub fn supports_software_luminosity(&self) -> bool {
+        match &self.effect {
+            ProfileEffect::Solid { .. } | ProfileEffect::Gradient { .. } => true,
+            ProfileEffect::HardwareMode { color, .. } => color.is_some(),
+        }
+    }
+
+    /// Return a new profile with luminosity scaled to percent (0..=100).
+    pub fn scaled(&self, percent: u8, curve: LuminosityCurve, new_name: Option<String>) -> Self {
+        let pct = percent.min(100);
+        let effect = match &self.effect {
+            ProfileEffect::Solid { color } => ProfileEffect::Solid {
+                color: color.scale_luminosity(pct, curve),
+            },
+            ProfileEffect::Gradient {
+                palette,
+                cycle_leds,
+            } => ProfileEffect::Gradient {
+                palette: scale_colors(palette, pct, curve),
+                cycle_leds: *cycle_leds,
+            },
+            ProfileEffect::HardwareMode { mode, color } => ProfileEffect::HardwareMode {
+                mode: mode.clone(),
+                color: color.map(|c| c.scale_luminosity(pct, curve)),
+            },
+        };
+        Self {
+            name: new_name.unwrap_or_else(|| self.name.clone()),
+            category: self.category,
+            description: self.description.clone(),
+            effect,
+            luminosity: pct,
+        }
+    }
+
+    /// Apply this profile to a controller, optionally overriding luminosity.
+    /// Returns a human-readable warning if a hardware-only animated mode ignores software dimming.
+    pub fn apply(
+        &self,
+        ctrl: &mut dyn RgbController,
+        luminosity_override: Option<u8>,
+        curve: LuminosityCurve,
+    ) -> Result<Option<String>> {
+        let effective_lum = luminosity_override.unwrap_or(self.luminosity).min(100);
+        let mut warning = None;
+
+        match &self.effect {
+            ProfileEffect::Solid { color } => {
+                let scaled = color.scale_luminosity(effective_lum, curve);
+                let total = ctrl.total_leds();
+                if total > 0 {
+                    ctrl.set_all_leds(&vec![scaled; total])?;
+                }
+            }
+            ProfileEffect::Gradient {
+                palette,
+                cycle_leds,
+            } => {
+                let scaled_palette = scale_colors(palette, effective_lum, curve);
+                let zone_counts: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
+                for (zi, count) in zone_counts.into_iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let colors = if count == 1 {
+                        vec![scaled_palette.first().copied().unwrap_or(Rgb::BLACK)]
+                    } else {
+                        interpolate_palette(&scaled_palette, count, *cycle_leds)
+                    };
+                    ctrl.set_zone_leds(zi, &colors)?;
+                }
+            }
+            ProfileEffect::HardwareMode { mode, color } => {
+                let mode_idx = ctrl.find_mode(mode).ok_or_else(|| {
+                    ControllerError::UnsupportedMode(mode.clone(), ctrl.info().name.clone())
+                })?;
+                let hw_brightness = ctrl.modes()[mode_idx].capabilities.hardware_brightness;
+                let scaled_color = color.map(|c| c.scale_luminosity(effective_lum, curve));
+                if effective_lum < 100 && !hw_brightness && scaled_color.is_none() {
+                    warning = Some(format!(
+                        "mode '{}' on '{}' is hardware-animated without a hardware brightness slider; luminosity {}% cannot be applied",
+                        mode,
+                        ctrl.info().name,
+                        effective_lum
+                    ));
+                }
+                ctrl.set_mode(mode_idx, scaled_color, Some(effective_lum))?;
+            }
+        }
+        Ok(warning)
+    }
+}
+
+fn hex(s: &str) -> Rgb {
+    s.parse().expect("valid built-in hex color")
+}
+
+/// All 19 built-in ARGBfy presets (4 utility, 10 gradients, 5 hardware animated).
+pub fn builtin_profiles() -> Vec<Profile> {
+    vec![
+        // Utility (4)
+        Profile {
+            name: "Dark Zero".into(),
+            category: ProfileCategory::Utility,
+            description: "All LEDs explicitly zeroed (#000000) in Direct mode across every channel"
+                .into(),
+            effect: ProfileEffect::Solid { color: Rgb::BLACK },
+            luminosity: 100,
+        },
+        Profile {
+            name: "warm-white".into(),
+            category: ProfileCategory::Utility,
+            description: "Soft warm white ambient glow (#FFCC88)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFCC88"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "cool-cyan".into(),
+            category: ProfileCategory::Utility,
+            description: "Clean icy cyan static illumination (#00D4FF)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#00D4FF"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "night-red".into(),
+            category: ProfileCategory::Utility,
+            description: "Low-glare dark red night mode (#440000)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#440000"),
+            },
+            luminosity: 100,
+        },
+        // Gradients (10)
+        Profile {
+            name: "aurora".into(),
+            category: ProfileCategory::Gradient,
+            description: "Northern lights emerald, teal, and violet gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#00FF87"),
+                    hex("#00C8FF"),
+                    hex("#7B2CBF"),
+                    hex("#00E5A0"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "cyberpunk".into(),
+            category: ProfileCategory::Gradient,
+            description: "Neon magenta, electric cyan, and deep violet".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#FF0099"),
+                    hex("#00F0FF"),
+                    hex("#9D00FF"),
+                    hex("#FF006E"),
+                ],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "dracula".into(),
+            category: ProfileCategory::Gradient,
+            description: "Dracula theme purple, pink, and cyan accents".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#BD93F9"),
+                    hex("#FF79C6"),
+                    hex("#8BE9FD"),
+                    hex("#6272A4"),
+                ],
+                cycle_leds: 18,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "lava".into(),
+            category: ProfileCategory::Gradient,
+            description: "Molten crimson, ember orange, and volcanic gold".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#8B0000"),
+                    hex("#FF2400"),
+                    hex("#FF7A00"),
+                    hex("#CC1100"),
+                ],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "matrix".into(),
+            category: ProfileCategory::Gradient,
+            description: "Phosphor terminal greens from deep forest to neon lime".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#003B00"),
+                    hex("#00FF41"),
+                    hex("#008F11"),
+                    hex("#00CC33"),
+                ],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "nord".into(),
+            category: ProfileCategory::Gradient,
+            description: "Arctic frost blues and slate cyan from the Nord palette".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#88C0D0"),
+                    hex("#81A1C1"),
+                    hex("#5E81AC"),
+                    hex("#8FBCBB"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "ocean".into(),
+            category: ProfileCategory::Gradient,
+            description: "Deep abyssal blue transitioning to bioluminescent aqua".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#001D6E"),
+                    hex("#0066FF"),
+                    hex("#00D4FF"),
+                    hex("#003B99"),
+                ],
+                cycle_leds: 18,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "sunset".into(),
+            category: ProfileCategory::Gradient,
+            description: "Warm sunset orange, coral pink, and twilight purple".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#FF4500"),
+                    hex("#FF8C00"),
+                    hex("#FF2E93"),
+                    hex("#6A0DAD"),
+                ],
+                cycle_leds: 18,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "synthwave".into(),
+            category: ProfileCategory::Gradient,
+            description: "80s outrun hot pink, ultraviolet, and laser blue".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#FF1E8E"),
+                    hex("#7A04EB"),
+                    hex("#00B8FF"),
+                    hex("#FF5F1F"),
+                ],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "vaporwave".into(),
+            category: ProfileCategory::Gradient,
+            description: "Pastel bubblegum pink, lavender, and mint teal".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#FF71CE"),
+                    hex("#B967FF"),
+                    hex("#01CDFE"),
+                    hex("#05FFA1"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        // Hardware animated (5)
+        Profile {
+            name: "motherboard-default".into(),
+            category: ProfileCategory::Animated,
+            description: "Stock motherboard hardware Rainbow effect".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Rainbow".into(),
+                color: None,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "rainbow".into(),
+            category: ProfileCategory::Animated,
+            description: "Hardware Rainbow wave across all channels".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Rainbow".into(),
+                color: None,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "spectrum-cycle".into(),
+            category: ProfileCategory::Animated,
+            description: "Smooth hardware Spectrum Cycle across the full hue wheel".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Spectrum Cycle".into(),
+                color: None,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "breathing-blue".into(),
+            category: ProfileCategory::Animated,
+            description: "Hardware Breathing pulse in cobalt blue (#0066FF)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Breathing".into(),
+                color: Some(hex("#0066FF")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "gentle-transition".into(),
+            category: ProfileCategory::Animated,
+            description: "Hardware Gentle Transition slow color fade".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Gentle Transition".into(),
+                color: None,
+            },
+            luminosity: 100,
+        },
+    ]
+}
+
+/// Save a profile as JSON in dir/<name>.json.
+pub fn save_profile_to(dir: &Path, profile: &Profile) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.json", profile.name));
+    let json = serde_json::to_string_pretty(profile)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&path, json)?;
+    Ok(path)
+}
+
+/// Write all 19 built-in profiles into ~/.config/argbfy/profiles/.
+pub fn init_profiles(luminosity: u8, curve: LuminosityCurve, force: bool) -> Result<usize> {
+    init_profiles_in(&AppConfig::profiles_dir(), luminosity, curve, force)
+}
+
+pub fn init_profiles_in(
+    dir: &Path,
+    luminosity: u8,
+    curve: LuminosityCurve,
+    force: bool,
+) -> Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    let mut written = 0usize;
+    for preset in builtin_profiles() {
+        let target = dir.join(format!("{}.json", preset.name));
+        if target.exists() && !force {
+            continue;
+        }
+        let prof = if luminosity < 100 {
+            preset.scaled(luminosity, curve, None)
+        } else {
+            preset
+        };
+        save_profile_to(dir, &prof)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// List all available profiles (saved on disk merged with built-ins).
+pub fn list_profiles() -> Vec<Profile> {
+    list_profiles_in(&AppConfig::profiles_dir())
+}
+
+pub fn list_profiles_in(dir: &Path) -> Vec<Profile> {
+    let mut profiles: Vec<Profile> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(p) = serde_json::from_str::<Profile>(&raw) {
+                        profiles.push(p);
+                    }
+                }
+            }
+        }
+    }
+    for preset in builtin_profiles() {
+        if !profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            profiles.push(preset);
+        }
+    }
+    profiles.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    profiles
+}
+
+/// Resolve a profile by name (case-insensitive), checking disk first then built-ins.
+pub fn find_profile(name: &str) -> Option<Profile> {
+    find_profile_in(&AppConfig::profiles_dir(), name)
+}
+
+pub fn find_profile_in(dir: &Path, name: &str) -> Option<Profile> {
+    let needle = name.trim();
+    let exact = dir.join(format!("{needle}.json"));
+    if exact.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&exact) {
+            if let Ok(p) = serde_json::from_str::<Profile>(&raw) {
+                return Some(p);
+            }
+        }
+    }
+    list_profiles_in(dir)
+        .into_iter()
+        .find(|p| p.name.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::asus_aura::AsusAuraController;
+    use crate::transport::{HidDeviceInfo, MockHidHandle};
+
+    #[test]
+    fn builtin_catalog_has_all_19_profiles() {
+        let all = builtin_profiles();
+        assert_eq!(all.len(), 19);
+        assert!(all.iter().any(|p| p.name == "Dark Zero"));
+        assert!(all.iter().any(|p| p.name == "motherboard-default"));
+        assert!(all.iter().any(|p| p.name == "cyberpunk"));
+    }
+
+    #[test]
+    fn applying_scaled_gradient_and_dark_zero_to_asus_mock() {
+        let handle = MockHidHandle::new();
+        let dev = HidDeviceInfo {
+            path: "/dev/hidraw4".into(),
+            vendor_id: 0x0B05,
+            product_id: 0x19AF,
+            serial_number: "9876543210".into(),
+            manufacturer: "ASUS".into(),
+            product: "AURA".into(),
+            interface_number: 2,
+            usage_page: 0xFF72,
+            usage: 0x00A1,
+        };
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let cyber = builtin_profiles()
+            .into_iter()
+            .find(|p| p.name == "cyberpunk")
+            .unwrap();
+        let warn = cyber
+            .apply(&mut ctrl, Some(40), LuminosityCurve::Perceptual)
+            .unwrap();
+        assert!(warn.is_none());
+
+        let dark = builtin_profiles()
+            .into_iter()
+            .find(|p| p.name == "Dark Zero")
+            .unwrap();
+        dark.apply(&mut ctrl, None, LuminosityCurve::Perceptual)
+            .unwrap();
+
+        let mb_default = builtin_profiles()
+            .into_iter()
+            .find(|p| p.name == "motherboard-default")
+            .unwrap();
+        let warn_hw = mb_default
+            .apply(&mut ctrl, Some(50), LuminosityCurve::Perceptual)
+            .unwrap();
+        assert!(warn_hw.is_some());
+    }
+}

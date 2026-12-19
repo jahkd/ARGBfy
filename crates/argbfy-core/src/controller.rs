@@ -1,0 +1,265 @@
+//! Core controller abstractions: devices, zones, modes, capabilities, and traits.
+
+use crate::color::Rgb;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ControllerError {
+    #[error("HID transport error: {0}")]
+    Hid(String),
+    #[error("network transport error: {0}")]
+    Network(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("unsupported mode '{0}' for device '{1}'")]
+    UnsupportedMode(String, String),
+    #[error("invalid zone index {0} (device has {1} zones)")]
+    InvalidZone(usize, usize),
+    #[error("invalid zone size {size} for zone '{zone}' (allowed {min}..={max})")]
+    InvalidZoneSize {
+        zone: String,
+        size: usize,
+        min: usize,
+        max: usize,
+    },
+    #[error("invalid device index {0}")]
+    InvalidDevice(usize),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, ControllerError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceType {
+    Motherboard,
+    LedStrip,
+    FanHub,
+    Cooler,
+    Peripheral,
+    Network,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneType {
+    Single,
+    Linear,
+    Matrix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMode {
+    None,
+    PerLed,
+    ModeSpecific,
+    Random,
+}
+
+/// Capabilities supported by a given hardware mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ModeCapabilities {
+    pub per_led: bool,
+    pub mode_specific_color: bool,
+    pub hardware_brightness: bool,
+    pub speed: bool,
+    pub direction: bool,
+    pub random_color: bool,
+}
+
+/// Hardware or software lighting mode exposed by a controller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mode {
+    pub name: String,
+    pub value: u16,
+    pub color_mode: ColorMode,
+    pub capabilities: ModeCapabilities,
+    pub speed_min: u32,
+    pub speed_max: u32,
+    pub speed: u32,
+    pub brightness_min: u32,
+    pub brightness_max: u32,
+    pub brightness: u32,
+    pub colors: Vec<Rgb>,
+}
+
+impl Mode {
+    pub fn direct(value: u16) -> Self {
+        Self {
+            name: "Direct".to_string(),
+            value,
+            color_mode: ColorMode::PerLed,
+            capabilities: ModeCapabilities {
+                per_led: true,
+                ..Default::default()
+            },
+            speed_min: 0,
+            speed_max: 0,
+            speed: 0,
+            brightness_min: 0,
+            brightness_max: 0,
+            brightness: 0,
+            colors: Vec::new(),
+        }
+    }
+
+    pub fn hardware_effect(name: impl Into<String>, value: u16, mode_color: bool) -> Self {
+        Self {
+            name: name.into(),
+            value,
+            color_mode: if mode_color {
+                ColorMode::ModeSpecific
+            } else {
+                ColorMode::None
+            },
+            capabilities: ModeCapabilities {
+                mode_specific_color: mode_color,
+                ..Default::default()
+            },
+            speed_min: 0,
+            speed_max: 0,
+            speed: 0,
+            brightness_min: 0,
+            brightness_max: 0,
+            brightness: 0,
+            colors: Vec::new(),
+        }
+    }
+}
+
+/// A logical RGB zone (fixed header, ARGB channel, fan port, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Zone {
+    pub name: String,
+    pub zone_type: ZoneType,
+    pub leds_count: usize,
+    pub leds_min: usize,
+    pub leds_max: usize,
+}
+
+impl Zone {
+    pub fn is_resizable(&self) -> bool {
+        self.leds_min != self.leds_max
+    }
+}
+
+/// Identifying metadata for a detected RGB controller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub driver: String,
+    pub vendor: String,
+    pub name: String,
+    pub description: String,
+    pub device_type: DeviceType,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub firmware: String,
+    pub serial: String,
+    pub location: String,
+}
+
+impl DeviceInfo {
+    /// Stable config key used for persisting zone sizes across restarts.
+    pub fn config_key(&self) -> String {
+        if !self.serial.is_empty() {
+            format!(
+                "{:04x}:{:04x}:{}",
+                self.vendor_id, self.product_id, self.serial
+            )
+        } else {
+            format!(
+                "{:04x}:{:04x}:{}",
+                self.vendor_id, self.product_id, self.location
+            )
+        }
+    }
+}
+
+/// Snapshot of a controller's full state for serialization and CLI display.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSnapshot {
+    pub index: usize,
+    pub info: DeviceInfo,
+    pub zones: Vec<Zone>,
+    pub modes: Vec<Mode>,
+    pub active_mode: usize,
+    pub total_leds: usize,
+}
+
+/// Core hardware controller trait implemented by every vendor driver.
+pub trait RgbController: Send {
+    fn info(&self) -> &DeviceInfo;
+    fn zones(&self) -> &[Zone];
+    fn modes(&self) -> &[Mode];
+    fn active_mode(&self) -> usize;
+
+    fn total_leds(&self) -> usize {
+        self.zones().iter().map(|z| z.leds_count).sum()
+    }
+
+    fn resize_zone(&mut self, zone_idx: usize, new_size: usize) -> Result<()>;
+
+    fn set_mode(
+        &mut self,
+        mode_idx: usize,
+        color: Option<Rgb>,
+        brightness_pct: Option<u8>,
+    ) -> Result<()>;
+
+    fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()>;
+
+    fn set_all_leds(&mut self, colors: &[Rgb]) -> Result<()> {
+        let mut offset = 0;
+        let zone_counts: Vec<usize> = self.zones().iter().map(|z| z.leds_count).collect();
+        for (zi, count) in zone_counts.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let end = (offset + count).min(colors.len());
+            let mut slice = if offset < colors.len() {
+                colors[offset..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            if slice.len() < count {
+                let fill = slice.last().copied().unwrap_or(Rgb::BLACK);
+                slice.resize(count, fill);
+            }
+            self.set_zone_leds(zi, &slice)?;
+            offset += count;
+        }
+        Ok(())
+    }
+
+    fn find_mode(&self, name: &str) -> Option<usize> {
+        let target = name.trim().to_ascii_lowercase();
+        self.modes()
+            .iter()
+            .position(|m| m.name.to_ascii_lowercase() == target)
+    }
+
+    fn snapshot(&self, index: usize) -> DeviceSnapshot {
+        DeviceSnapshot {
+            index,
+            info: self.info().clone(),
+            zones: self.zones().to_vec(),
+            modes: self.modes().to_vec(),
+            active_mode: self.active_mode(),
+            total_leds: self.total_leds(),
+        }
+    }
+}
