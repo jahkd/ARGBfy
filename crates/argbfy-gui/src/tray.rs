@@ -104,7 +104,7 @@ impl Tray for ArgbfyTray {
             icon_pixmap: Vec::new(),
             title: "ARGBfy".into(),
             description: format!(
-                "{} · {}%",
+                "{} | {}%",
                 self.active_profile.as_deref().unwrap_or("No profile"),
                 self.luminosity
             ),
@@ -117,7 +117,7 @@ impl Tray for ArgbfyTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let header = format!(
-            "{}  ·  {}%  ·  {} controller{}",
+            "{}  |  {}%  |  {} controller{}",
             self.active_profile.as_deref().unwrap_or("No profile"),
             self.luminosity,
             self.devices,

@@ -208,7 +208,7 @@ impl ArgbfyApp {
                 let text = if o.warnings.is_empty() {
                     o.message
                 } else {
-                    format!("{} — {}", o.message, o.warnings.join("; "))
+                    format!("{} - {}", o.message, o.warnings.join("; "))
                 };
                 self.message = Some((text, false, Instant::now()));
             }
@@ -281,11 +281,16 @@ impl ArgbfyApp {
                 ui.add_space(14.0);
 
                 let (badge, color) = if self.status.daemon {
-                    ("● Daemon connected", Color32::from_rgb(0x3d, 0xdc, 0x84))
+                    ("Daemon connected", Color32::from_rgb(0x3d, 0xdc, 0x84))
                 } else {
-                    ("● Direct HID", Color32::from_rgb(0xff, 0xb0, 0x20))
+                    ("Direct HID", Color32::from_rgb(0xff, 0xb0, 0x20))
                 };
-                ui.label(RichText::new(badge).color(color).size(13.0));
+                ui.horizontal(|ui| {
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, color);
+                    ui.label(RichText::new(badge).color(color).size(13.0));
+                });
                 ui.label(
                     RichText::new(format!(
                         "{} controller{}",
@@ -301,7 +306,7 @@ impl ArgbfyApp {
                 ui.label(
                     RichText::new(format!(
                         "Active: {}",
-                        self.status.active_profile.as_deref().unwrap_or("—")
+                        self.status.active_profile.as_deref().unwrap_or("-")
                     ))
                     .color(MUTED),
                 );
@@ -447,7 +452,7 @@ impl ArgbfyApp {
                             ui.selectable_value(
                                 &mut self.target,
                                 Target::Zone(di, zi),
-                                format!("      ↳ {} ({} LEDs)", z.name, z.leds_count),
+                                format!("      > {} ({} LEDs)", z.name, z.leds_count),
                             );
                         }
                     }
@@ -499,7 +504,7 @@ impl ArgbfyApp {
                     let hsv = c.to_hsv();
                     ui.label(
                         RichText::new(format!(
-                            "RGB {}, {}, {}   HSV {:.0}°, {:.0}%, {:.0}%",
+                            "RGB {}, {}, {}   HSV {:.0} deg, {:.0}%, {:.0}%",
                             c.r,
                             c.g,
                             c.b,
@@ -553,7 +558,7 @@ impl ArgbfyApp {
 
     fn studio_gradient(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(RichText::new("Gradient stops (2–6)").strong());
+            ui.label(RichText::new("Gradient stops (2-6)").strong());
             let mut remove: Option<usize> = None;
             let mut swap: Option<(usize, usize)> = None;
             let len = self.stops.len();
@@ -567,14 +572,14 @@ impl ArgbfyApp {
                             .color(MUTED),
                     );
                     if ui
-                        .add_enabled(i > 0, egui::Button::new("◀"))
+                        .add_enabled(i > 0, egui::Button::new("<"))
                         .on_hover_text("Move left")
                         .clicked()
                     {
                         swap = Some((i, i - 1));
                     }
                     if ui
-                        .add_enabled(i + 1 < len, egui::Button::new("▶"))
+                        .add_enabled(i + 1 < len, egui::Button::new(">"))
                         .on_hover_text("Move right")
                         .clicked()
                     {
@@ -766,7 +771,7 @@ impl ArgbfyApp {
 
     fn profiles_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Profiles");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (f, label) in [
                 (ProfileFilter::All, "All"),
                 (ProfileFilter::Utility, "Utility"),
@@ -776,86 +781,56 @@ impl ArgbfyApp {
             ] {
                 ui.selectable_value(&mut self.filter, f, label);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Reload list").clicked() {
-                    self.profiles = list_profiles();
-                }
-            });
+            if ui.button("Reload list").clicked() {
+                self.profiles = list_profiles();
+            }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let startup = AppConfig::load()
             .startup_profile
             .unwrap_or_else(|| "Dark Zero".into());
         let profiles = self.profiles.clone();
+        let visible: Vec<&Profile> = profiles
+            .iter()
+            .filter(|p| {
+                let custom = !is_builtin(&p.name) || p.category == ProfileCategory::Custom;
+                match self.filter {
+                    ProfileFilter::All => true,
+                    ProfileFilter::Utility => p.category == ProfileCategory::Utility,
+                    ProfileFilter::Gradients => p.category == ProfileCategory::Gradient,
+                    ProfileFilter::Animated => p.category == ProfileCategory::Animated,
+                    ProfileFilter::Custom => custom,
+                }
+            })
+            .collect();
+        if visible.is_empty() {
+            ui.label(RichText::new("No profiles in this category.").color(MUTED));
+            return;
+        }
+
         let mut action: Option<(u8, String)> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for p in &profiles {
+        let gap = 12.0;
+        let avail = ui.available_width();
+        let cols = ((avail + gap) / (250.0 + gap)).floor().clamp(1.0, 4.0) as usize;
+        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+
+        for row in visible.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for p in row {
                     let custom = !is_builtin(&p.name) || p.category == ProfileCategory::Custom;
-                    let visible = match self.filter {
-                        ProfileFilter::All => true,
-                        ProfileFilter::Utility => p.category == ProfileCategory::Utility,
-                        ProfileFilter::Gradients => p.category == ProfileCategory::Gradient,
-                        ProfileFilter::Animated => p.category == ProfileCategory::Animated,
-                        ProfileFilter::Custom => custom,
-                    };
-                    if !visible {
-                        continue;
-                    }
                     let active = self
                         .status
                         .active_profile
                         .as_deref()
                         .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
-                    egui::Frame::new()
-                        .fill(CARD)
-                        .corner_radius(10.0)
-                        .inner_margin(10.0)
-                        .stroke(Stroke::new(
-                            if active { 2.0 } else { 1.0 },
-                            if active {
-                                ACCENT
-                            } else {
-                                Color32::from_gray(45)
-                            },
-                        ))
-                        .show(ui, |ui| {
-                            ui.set_width(210.0);
-                            ui.set_min_height(120.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&p.name).strong().size(15.0));
-                                if startup.eq_ignore_ascii_case(&p.name) {
-                                    ui.label(RichText::new("startup").size(10.0).color(ACCENT));
-                                }
-                            });
-                            ui.label(
-                                RichText::new(format!("{:?}", p.category).to_lowercase())
-                                    .size(11.0)
-                                    .color(MUTED),
-                            );
-                            let preview = p.preview_palette();
-                            let samples = if preview.len() == 1 {
-                                vec![preview[0]; 32]
-                            } else {
-                                interpolate_palette(&preview, 48, 24)
-                            };
-                            gradient_bar(ui, &samples, 18.0);
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Apply").clicked() {
-                                    action = Some((0, p.name.clone()));
-                                }
-                                if ui.small_button("Set startup").clicked() {
-                                    action = Some((1, p.name.clone()));
-                                }
-                                if custom && ui.small_button("Delete").clicked() {
-                                    action = Some((2, p.name.clone()));
-                                }
-                            });
-                        });
+                    let is_startup = startup.eq_ignore_ascii_case(&p.name);
+                    profile_card(ui, p, card_w, custom, active, is_startup, &mut action);
                 }
             });
-        });
+            ui.add_space(gap);
+        }
+
         if let Some((kind, name)) = action {
             match kind {
                 0 => {
@@ -915,7 +890,7 @@ impl ArgbfyApp {
                 .collect();
         }
         let mut pending: Option<(usize, usize, usize)> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        {
             for (di, d) in devices.iter().enumerate() {
                 egui::Frame::new()
                     .fill(CARD)
@@ -945,7 +920,7 @@ impl ArgbfyApp {
                                     ui,
                                     "Firmware",
                                     if d.info.firmware.is_empty() {
-                                        "—"
+                                        "-"
                                     } else {
                                         &d.info.firmware
                                     },
@@ -963,7 +938,7 @@ impl ArgbfyApp {
                                 ui.label(format!("{zi}. {}", z.name));
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} LEDs · range {}..={}",
+                                        "{} LEDs | range {}..={}",
                                         z.leds_count, z.leds_min, z.leds_max
                                     ))
                                     .color(MUTED)
@@ -998,7 +973,7 @@ impl ArgbfyApp {
                     });
                 ui.add_space(10.0);
             }
-        });
+        }
         if let Some((d, z, size)) = pending {
             let r = self.backend.resize_zone(d, z, size);
             self.report(r);
@@ -1007,7 +982,7 @@ impl ArgbfyApp {
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings & System");
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        {
             card(ui, |ui| {
                 ui.label(RichText::new("Defaults").strong());
                 ui.horizontal(|ui| {
@@ -1016,7 +991,11 @@ impl ArgbfyApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Luminosity curve");
-                    ui.selectable_value(&mut self.cfg_curve, LuminosityCurve::Perceptual, "Perceptual gamma 2.2");
+                    ui.selectable_value(
+                        &mut self.cfg_curve,
+                        LuminosityCurve::Perceptual,
+                        "Perceptual gamma 2.2",
+                    );
                     ui.selectable_value(&mut self.cfg_curve, LuminosityCurve::Linear, "Linear");
                 });
                 if ui.button("Save defaults").clicked() {
@@ -1040,7 +1019,11 @@ impl ArgbfyApp {
                         .selected_text(self.startup_profile.clone())
                         .show_ui(ui, |ui| {
                             for p in &self.profiles {
-                                ui.selectable_value(&mut self.startup_profile, p.name.clone(), &p.name);
+                                ui.selectable_value(
+                                    &mut self.startup_profile,
+                                    p.name.clone(),
+                                    &p.name,
+                                );
                             }
                         });
                     if ui.button("Set startup profile").clicked() {
@@ -1070,7 +1053,11 @@ impl ArgbfyApp {
                     ui.label(RichText::new("No WLED endpoints configured.").color(MUTED));
                 }
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.wled_new).hint_text("192.168.1.50 or wled.local").desired_width(220.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wled_new)
+                            .hint_text("192.168.1.50 or wled.local")
+                            .desired_width(220.0),
+                    );
                     if ui.button("Add").clicked() {
                         let host = self.wled_new.trim().to_string();
                         if !host.is_empty() {
@@ -1099,23 +1086,42 @@ impl ArgbfyApp {
             card(ui, |ui| {
                 ui.label(RichText::new("Desktop integration").strong());
                 let mut auto = self.autostart;
-                if ui.checkbox(&mut auto, "Start ARGBfy minimized to the top-bar tray on login").changed() {
+                if ui
+                    .checkbox(
+                        &mut auto,
+                        "Start ARGBfy minimized to the top-bar tray on login",
+                    )
+                    .changed()
+                {
                     match set_autostart(auto) {
                         Ok(()) => {
                             self.autostart = auto;
-                            self.info(if auto { "Autostart enabled" } else { "Autostart disabled" });
+                            self.info(if auto {
+                                "Autostart enabled"
+                            } else {
+                                "Autostart disabled"
+                            });
                         }
                         Err(e) => self.error(e.to_string()),
                     }
                 }
-                ui.label(RichText::new(autostart_path().display().to_string()).color(MUTED).size(12.0).monospace());
+                ui.label(
+                    RichText::new(autostart_path().display().to_string())
+                        .color(MUTED)
+                        .size(12.0)
+                        .monospace(),
+                );
             });
             ui.add_space(10.0);
             card(ui, |ui| {
                 ui.label(RichText::new("Daemon & permissions").strong());
                 ui.label(format!(
-                    "Daemon: {}  ·  socket {}",
-                    if self.status.daemon { "connected" } else { "not running (direct HID)" },
+                    "Daemon: {}  |  socket {}",
+                    if self.status.daemon {
+                        "connected"
+                    } else {
+                        "not running (direct HID)"
+                    },
                     AppConfig::default_socket_path().display()
                 ));
                 let svc = std::process::Command::new("systemctl")
@@ -1129,20 +1135,30 @@ impl ArgbfyApp {
                 ui.label(format!(
                     "udev rules: {} ({})",
                     rules.display(),
-                    if rules.exists() { "installed" } else { "not installed" }
-                ));
-                egui::CollapsingHeader::new("View udev rules for supported controllers").show(ui, |ui| {
-                    let text = if rules.exists() {
-                        std::fs::read_to_string(&rules).unwrap_or_default()
+                    if rules.exists() {
+                        "installed"
                     } else {
-                        DriverRegistry::new().generate_udev_rules()
-                    };
-                    egui::ScrollArea::vertical().max_height(220.0).id_salt("udev").show(ui, |ui| {
-                        ui.label(RichText::new(text).monospace().size(11.0));
-                    });
-                });
+                        "not installed"
+                    }
+                ));
+                egui::CollapsingHeader::new("View udev rules for supported controllers").show(
+                    ui,
+                    |ui| {
+                        let text = if rules.exists() {
+                            std::fs::read_to_string(&rules).unwrap_or_default()
+                        } else {
+                            DriverRegistry::new().generate_udev_rules()
+                        };
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .id_salt("udev")
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(text).monospace().size(11.0));
+                            });
+                    },
+                );
             });
-        });
+        }
     }
 }
 
@@ -1185,6 +1201,184 @@ pub fn set_startup_profile(name: &str) -> Result<String, String> {
     Ok(format!(
         "Startup profile set to '{name}' in config.toml{note}"
     ))
+}
+
+/// Compact fixed-size profile card: preview banner, name + badges, action buttons.
+#[allow(clippy::too_many_arguments)]
+fn profile_card(
+    ui: &mut egui::Ui,
+    p: &Profile,
+    width: f32,
+    custom: bool,
+    active: bool,
+    is_startup: bool,
+    action: &mut Option<(u8, String)>,
+) {
+    let pad = 10.0;
+    let height = 124.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 10.0, CARD);
+    painter.rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(
+            if active { 2.0 } else { 1.0 },
+            if active {
+                ACCENT
+            } else {
+                Color32::from_gray(45)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    // Top: full-width rounded preview banner.
+    let inner_w = (width - pad * 2.0).max(20.0);
+    let banner =
+        egui::Rect::from_min_size(rect.min + egui::vec2(pad, pad), egui::vec2(inner_w, 36.0));
+    let preview = p.preview_palette();
+    let samples = if preview.len() <= 1 {
+        vec![preview.first().copied().unwrap_or(Rgb::BLACK); 32]
+    } else {
+        interpolate_palette(&preview, 64, 32)
+    };
+    paint_rounded_gradient(&painter, banner, &samples, 6.0);
+
+    // Middle: name + type badge + active/startup markers.
+    let mid_y = banner.bottom() + 10.0;
+    let kind = match &p.effect {
+        ProfileEffect::Solid { .. } => "solid",
+        ProfileEffect::Gradient { .. } => "gradient",
+        ProfileEffect::HardwareMode { .. } => "animated",
+    };
+    let name_font = egui::FontId::new(14.0, egui::FontFamily::Name("bold".into()));
+    let small = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+    let name_galley = painter.layout_no_wrap(p.name.clone(), name_font, Color32::WHITE);
+    let name_w = name_galley.size().x;
+    let max_name_w = inner_w - 70.0;
+    painter
+        .with_clip_rect(egui::Rect::from_min_size(
+            egui::pos2(banner.left(), mid_y),
+            egui::vec2(max_name_w.max(20.0), 20.0),
+        ))
+        .galley(
+            egui::pos2(banner.left(), mid_y),
+            name_galley,
+            Color32::WHITE,
+        );
+    let badge_x = banner.left() + name_w.min(max_name_w) + 8.0;
+    painter.text(
+        egui::pos2(badge_x, mid_y + 2.0),
+        egui::Align2::LEFT_TOP,
+        kind,
+        small.clone(),
+        MUTED,
+    );
+    let mut right = banner.right();
+    if active {
+        let g = painter.layout_no_wrap("active".into(), small.clone(), ACCENT);
+        right -= g.size().x;
+        painter.galley(egui::pos2(right, mid_y + 2.0), g, ACCENT);
+        right -= 8.0;
+    }
+    if is_startup {
+        let g = painter.layout_no_wrap(
+            "startup".into(),
+            small.clone(),
+            Color32::from_rgb(0x3d, 0xdc, 0x84),
+        );
+        right -= g.size().x;
+        painter.galley(
+            egui::pos2(right, mid_y + 2.0),
+            g,
+            Color32::from_rgb(0x3d, 0xdc, 0x84),
+        );
+    }
+
+    // Bottom: action buttons.
+    let btn_top = rect.bottom() - pad - 24.0;
+    let btn_rect = egui::Rect::from_min_max(
+        egui::pos2(banner.left(), btn_top),
+        egui::pos2(banner.right(), btn_top + 24.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(btn_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 6.0;
+    let apply = egui::Button::new(RichText::new("Apply").color(Color32::WHITE)).fill(ACCENT);
+    if child.add(apply).clicked() {
+        *action = Some((0, p.name.clone()));
+    }
+    if child.button("Set startup").clicked() {
+        *action = Some((1, p.name.clone()));
+    }
+    if custom && child.button("Delete").clicked() {
+        *action = Some((2, p.name.clone()));
+    }
+}
+
+/// Paint a horizontal color gradient clipped to a rounded rectangle.
+fn paint_rounded_gradient(painter: &egui::Painter, rect: egui::Rect, colors: &[Rgb], radius: f32) {
+    if colors.is_empty() {
+        return;
+    }
+    let radius = radius.min(rect.height() / 2.0).min(rect.width() / 2.0);
+    let n = colors.len() as f32;
+    let at = |x: f32| -> Color32 {
+        let t = ((x - rect.left()) / rect.width()).clamp(0.0, 0.9999);
+        let c = colors[(t * n) as usize];
+        Color32::from_rgb(c.r, c.g, c.b)
+    };
+    let mut mesh = egui::Mesh::default();
+    let steps = 24usize;
+    // Vertical span inset by the rounded corner offset at column x.
+    let column = |x: f32| -> (f32, f32) {
+        let dx_left = rect.left() + radius - x;
+        let dx_right = x - (rect.right() - radius);
+        let dx = dx_left.max(dx_right).max(0.0);
+        let inset = if dx > 0.0 {
+            radius - (radius * radius - dx * dx).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        (rect.top() + inset, rect.bottom() - inset)
+    };
+    let mut xs: Vec<f32> = Vec::new();
+    for i in 0..=steps {
+        xs.push(rect.left() + radius * i as f32 / steps as f32);
+    }
+    for i in 1..colors.len() {
+        xs.push(rect.left() + rect.width() * i as f32 / n);
+    }
+    for i in 0..=steps {
+        xs.push(rect.right() - radius + radius * i as f32 / steps as f32);
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    for w in xs.windows(2) {
+        let (x0, x1) = (w[0], w[1]);
+        let (t0, b0) = column(x0 + 0.01);
+        let (t1, b1) = column(x1 - 0.01);
+        let base = mesh.vertices.len() as u32;
+        let c0 = at(x0);
+        let c1 = at(x1);
+        mesh.colored_vertex(egui::pos2(x0, t0), c0);
+        mesh.colored_vertex(egui::pos2(x0, b0), c0);
+        mesh.colored_vertex(egui::pos2(x1, t1), c1);
+        mesh.colored_vertex(egui::pos2(x1, b1), c1);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 2, base + 1, base + 3);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, Color32::from_black_alpha(120)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
@@ -1245,7 +1439,43 @@ fn paint_ring(p: &egui::Painter, rect: egui::Rect) {
     p.circle_stroke(c, radius * 0.75, Stroke::new(1.5, Color32::from_gray(200)));
 }
 
+/// Fonts vendored in assets/fonts (DejaVu, Bitstream Vera / public-domain license).
+const FONT_SANS: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSans.ttf");
+const FONT_SANS_BOLD: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSans-Bold.ttf");
+const FONT_MONO: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf");
+
+fn install_local_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::empty();
+    fonts.font_data.insert(
+        "argbfy-sans".into(),
+        FontData::from_static(FONT_SANS).into(),
+    );
+    fonts.font_data.insert(
+        "argbfy-sans-bold".into(),
+        FontData::from_static(FONT_SANS_BOLD).into(),
+    );
+    fonts.font_data.insert(
+        "argbfy-mono".into(),
+        FontData::from_static(FONT_MONO).into(),
+    );
+    fonts.families.insert(
+        FontFamily::Proportional,
+        vec!["argbfy-sans".into(), "argbfy-sans-bold".into()],
+    );
+    fonts.families.insert(
+        FontFamily::Monospace,
+        vec!["argbfy-mono".into(), "argbfy-sans".into()],
+    );
+    fonts.families.insert(
+        FontFamily::Name("bold".into()),
+        vec!["argbfy-sans-bold".into()],
+    );
+    ctx.set_fonts(fonts);
+}
+
 fn apply_theme(ctx: &egui::Context) {
+    install_local_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = Color32::from_rgb(0x0e, 0x10, 0x18);
     visuals.window_fill = PANEL;
@@ -1278,11 +1508,16 @@ impl eframe::App for ArgbfyApp {
                     .fill(Color32::from_rgb(0x0e, 0x10, 0x18))
                     .inner_margin(18.0),
             )
-            .show(ctx, |ui| match self.tab {
-                Tab::Studio => self.studio(ui),
-                Tab::Profiles => self.profiles_tab(ui),
-                Tab::Devices => self.devices_tab(ui),
-                Tab::Settings => self.settings_tab(ui),
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("tab-scroll", self.tab as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Studio => self.studio(ui),
+                        Tab::Profiles => self.profiles_tab(ui),
+                        Tab::Devices => self.devices_tab(ui),
+                        Tab::Settings => self.settings_tab(ui),
+                    });
             });
     }
 }
