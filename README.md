@@ -1,6 +1,6 @@
 # ARGBfy
 
-Standalone, open-source multi-vendor RGB/ARGB hardware controller for Linux and Windows with perceptual luminosity control, 19 built-in lighting profiles, a local daemon, a native desktop GUI, and (on Linux) a GNOME top-bar tray icon.
+Open-source RGB/ARGB controller for Linux and Windows. Provides a CLI, a local daemon, a desktop GUI, and a GNOME top-bar tray icon on Linux, with perceptual luminosity control and 19 built-in profiles.
 
 ## Architecture Overview
 
@@ -8,9 +8,9 @@ ARGBfy is a Rust Cargo workspace with three crates:
 
 | Crate | Binary / Role |
 |---|---|
-| `crates/argbfy-core` | Core color math (perceptual gamma 2.2 & linear luminosity), 9 vendor drivers, mock HID transport, profile engine, TOML config, local IPC types (Unix socket on Linux, `127.0.0.1:47391` on Windows), and on-demand GitHub Releases updater. |
-| `crates/argbfy-cli` | `argbfy` console CLI and local daemon that holds HID handles cleanly across CLI/GUI/tray calls (`$XDG_RUNTIME_DIR/argbfy.sock` on Linux, `127.0.0.1:47391` on Windows). |
-| `crates/argbfy-gui` | `argbfy-gui` native `eframe`/`egui` desktop studio (Lighting Studio, Profiles, Devices & Zones, Settings & System, About ARGBfy). On Linux it also provides the `ksni` GNOME StatusNotifier tray icon (`--minimized`). On Windows it is a window-only GUI app (no console window). |
+| `crates/argbfy-core` | Color math (perceptual gamma 2.2 and linear luminosity), 9 vendor drivers, mock HID transport, profiles, TOML config, IPC types (Unix socket on Linux, `127.0.0.1:47391` on Windows), and the GitHub Releases updater. |
+| `crates/argbfy-cli` | `argbfy` console CLI and local daemon that keeps HID handles open across CLI, GUI, and tray calls (`$XDG_RUNTIME_DIR/argbfy.sock` on Linux, `127.0.0.1:47391` on Windows). |
+| `crates/argbfy-gui` | `argbfy-gui` `eframe`/`egui` desktop app with Lighting, Profiles, Devices & Zones, Settings & System, and About tabs. On Linux it also provides the `ksni` StatusNotifier tray icon (`--minimized`). On Windows it opens no console window. |
 
 ## Supported Controllers
 
@@ -41,15 +41,15 @@ Download the package for your architecture from [GitHub Releases](https://github
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./argbfy_1.0.2_amd64.deb
+sudo apt install ./argbfy_1.0.3_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install ./argbfy-1.0.2-1.x86_64.rpm
+sudo dnf install ./argbfy-1.0.3-1.x86_64.rpm
 
 # AppImage
-chmod +x argbfy-1.0.2-linux-x86_64.AppImage
-./argbfy-1.0.2-linux-x86_64.AppImage            # opens the GUI
-./argbfy-1.0.2-linux-x86_64.AppImage --cli list # runs the CLI
+chmod +x argbfy-1.0.3-linux-x86_64.AppImage
+./argbfy-1.0.3-linux-x86_64.AppImage            # opens the GUI
+./argbfy-1.0.3-linux-x86_64.AppImage --cli list # runs the CLI
 
 # Portable archive
 tar -xzf argbfy-linux-x86_64.tar.gz
@@ -114,25 +114,25 @@ argbfy upgrade                            # Interactive confirm-before-upgrade
 
 ## Desktop GUI & Tray
 
-- `argbfy-gui` - Opens the desktop utility window (single-instance). On Linux it also ensures the top-bar tray icon is running.
-- `argbfy-gui --minimized` - On Linux, runs only the lightweight top-bar tray icon (ideal for login autostart). On Windows there is no tray, so the window opens.
+- `argbfy-gui`: opens the desktop utility window (single-instance). On Linux it also ensures the top-bar tray icon is running.
+- `argbfy-gui --minimized`: on Linux, runs only the top-bar tray icon (for login autostart). On Windows there is no tray, so the window opens.
 - On Windows, `argbfy-gui.exe` is window-only and never opens a console window; use `argbfy.exe` for CLI commands.
-- **About ARGBfy tab** — Displays embedded version, git commit, build date, supported controller families, and an on-demand **Check for Updates** button with an explicit confirmation prompt before downloading or replacing binaries.
+- **About tab**: shows version, git commit, build date, and supported controllers. **Check for Updates** queries GitHub Releases and asks for confirmation before installing.
 
 ## Upgrading
 
 - **In-app:** Open **About ARGBfy** -> **Check for Updates** -> review the version and release notes -> click **Install & Upgrade**.
-- **CLI:** Run `argbfy upgrade`. Archives are verified against `SHA256SUMS` when attached (failing closed on mismatch), atomically installed into `~/.local/bin/` on Linux (or `%LOCALAPPDATA%\ARGBfy\bin` on Windows), and `argbfy.service` is restarted automatically on Linux. The updater downloads the portable `.tar.gz` (Linux) or `.zip` (Windows) for the current OS and architecture.
+- **CLI:** Run `argbfy upgrade`. Archives are verified against `SHA256SUMS` when present (a mismatch aborts the upgrade) and installed atomically into `~/.local/bin/` on Linux (or `%LOCALAPPDATA%\ARGBfy\bin` on Windows), and `argbfy.service` is restarted automatically on Linux. The updater downloads the portable `.tar.gz` (Linux) or `.zip` (Windows) for the current OS and architecture.
 
 ## Troubleshooting
 
 - **Permission denied on `/dev/hidraw*`:** Install the udev rules above and unplug/replug or run `sudo udevadm trigger`.
-- **Luminosity slider has no effect on Rainbow / motherboard-default:** Native hardware-animated modes on ASUS Aura (and similar boards) run in controller firmware without a hardware brightness register. Switch to any Direct Solid or Gradient profile for full 0–100% perceptual dimming.
+- **Luminosity on hardware effects:** hardware-animated modes on controllers without a hardware brightness register (such as ASUS Aura Rainbow) are rendered by the daemon in Direct mode and dimmed in software. 0% turns the LEDs off. With `--direct`, no daemon is running, so these modes cannot be dimmed.
 - **Daemon not responding:** Check `systemctl --user status argbfy.service` or pass `--direct` to bypass the daemon.
 
 ## Documentation
 
-- [Adding New Controllers](docs/ADDING_CONTROLLERS.md)
+- [Adding Controllers](docs/ADDING_CONTROLLERS.md)
 - [Development & Architecture Guide](docs/DEVELOPMENT.md)
 - [Contributor & AI Agent Conventions](AGENTS.md)
 - [Contributing Guide](CONTRIBUTING.md)

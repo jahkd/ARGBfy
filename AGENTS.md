@@ -1,4 +1,4 @@
-# AGENTS.md — Contributor & AI-Agent Conventions for ARGBfy
+# AGENTS.md: Contributor and Agent Conventions
 
 ## Repository Rules
 
@@ -10,7 +10,7 @@
    - Never fetch external fonts, icons, or CDN resources.
    - Network requests are permitted ONLY for user-configured WLED endpoints and on-demand update checks (`argbfy upgrade` or clicking **Check for Updates** in the About tab). Never auto-check on startup.
 3. **Plain ASCII UI Text:**
-   - Keep all GUI and tray labels plain ASCII (no Unicode arrows, em-dashes, or emoji) to guarantee zero missing-glyph boxes across Linux font configurations.
+   - Keep all GUI and tray labels plain ASCII (no Unicode arrows, em-dashes, or emoji) to avoid missing-glyph boxes on Linux font configurations.
 4. **Hardware Protocol Safety:**
    - Always test HID packet framing against `MockHidHandle` before touching live hardware.
    - On multi-interface HID devices (e.g., ASUS `0b05:19af`), strictly filter by `usage_page` and `usage` so auxiliary interfaces are never opened.

@@ -727,4 +727,40 @@ mod tests {
         assert_eq!(color_pkts[0][3], 0x01);
         assert_eq!(&color_pkts[0][5..8], &[0x00, 0x66, 0xFF]);
     }
+
+    #[test]
+    fn zero_luminosity_turns_off_hardware_rainbow_via_direct_black() {
+        use crate::profile::{find_profile_in, ProfileEffect};
+        let (dev, handle) = mock_b650m_device();
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let dir = std::env::temp_dir().join("argbfy-no-such-profiles-dir");
+        let prof = find_profile_in(&dir, "motherboard-default").unwrap();
+        assert!(matches!(prof.effect, ProfileEffect::HardwareMode { .. }));
+
+        prof.apply(
+            &mut ctrl,
+            Some(100),
+            crate::color::LuminosityCurve::Perceptual,
+        )
+        .unwrap();
+        let rainbow = ctrl.find_mode("Rainbow").unwrap();
+        assert_eq!(ctrl.active_mode(), rainbow);
+
+        let before = handle.recorded_writes().len();
+        let warning = prof
+            .apply(
+                &mut ctrl,
+                Some(0),
+                crate::color::LuminosityCurve::Perceptual,
+            )
+            .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(ctrl.active_mode(), 0, "0% must switch to Direct");
+        let after = &handle.recorded_writes()[before..];
+        let direct: Vec<&Vec<u8>> = after.iter().filter(|p| p[1] == CMD_DIRECT).collect();
+        assert!(!direct.is_empty());
+        for p in direct {
+            assert!(p[5..].iter().all(|b| *b == 0), "0% must write black pixels");
+        }
+    }
 }

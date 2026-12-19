@@ -1,6 +1,6 @@
 //! ARGBfy CLI & local Unix socket daemon.
 
-use argbfy_core::color::{LuminosityCurve, Rgb};
+use argbfy_core::color::{scale_colors, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
 use argbfy_core::controller::{DeviceSnapshot, RgbController};
 use argbfy_core::drivers::DriverRegistry;
@@ -18,12 +18,15 @@ use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
     name = "argbfy",
     version,
-    about = "Standalone multi-vendor RGB/ARGB hardware controller with luminosity control and profiles"
+    about = "Multi-vendor RGB/ARGB controller for Linux and Windows"
 )]
 struct Cli {
     /// Bypass a running argbfy daemon and open HID devices directly.
@@ -127,7 +130,7 @@ enum Command {
         #[command(subcommand)]
         action: ProfileAction,
     },
-    /// Run the local Unix socket daemon to hold HID handles cleanly across CLI calls.
+    /// Run the local daemon that holds HID handles for CLI, GUI, and tray clients.
     Daemon {
         /// Apply this profile automatically on daemon startup.
         #[arg(short, long)]
@@ -137,7 +140,7 @@ enum Command {
     Drivers,
     /// Print Linux udev rules (/etc/udev/rules.d/60-argbfy.rules) for all supported controllers.
     Udev,
-    /// Print a ready-to-use systemd user service unit for 'argbfy daemon'.
+    /// Print a systemd user service unit for 'argbfy daemon'.
     Systemd,
     /// Show ARGBfy version, git commit hash, and build date.
     Version,
@@ -215,7 +218,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Drivers => {
             let registry = DriverRegistry::new();
             for desc in registry.descriptors() {
-                println!("{} [{}] — {}", desc.vendor, desc.id, desc.protocol);
+                println!("{} [{}]: {}", desc.vendor, desc.id, desc.protocol);
                 if desc.devices.is_empty() {
                     println!("  (network/configured endpoints)");
                 } else {
@@ -623,6 +626,12 @@ fn apply_mode_to_controllers(
     let mut warnings = Vec::new();
     for idx in &indices {
         let ctrl = ctrls[*idx].as_mut();
+        if luminosity == Some(0) {
+            let total = ctrl.total_leds();
+            ctrl.set_all_leds(&vec![Rgb::BLACK; total])
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
         let mode_idx = ctrl.find_mode(mode_name).ok_or_else(|| {
             format!(
                 "mode '{}' not supported by '{}'",
@@ -762,6 +771,191 @@ fn apply_gradient_to_controllers(
     ))
 }
 
+type SharedControllers = Arc<Mutex<Vec<Box<dyn RgbController>>>>;
+
+/// Background software animation that renders a hardware effect in Direct mode
+/// with luminosity scaling, for controllers whose hardware modes cannot dim.
+struct SoftwareAnimator {
+    generation: Arc<AtomicU64>,
+    luminosity: Arc<AtomicU8>,
+    linear_curve: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SoftwareAnimator {
+    fn new() -> Self {
+        Self {
+            generation: Arc::new(AtomicU64::new(0)),
+            luminosity: Arc::new(AtomicU8::new(100)),
+            linear_curve: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Update brightness of a running animation without restarting it.
+    fn set_level(&self, luminosity: u8, curve: LuminosityCurve) {
+        self.luminosity
+            .store(luminosity.min(100), Ordering::Relaxed);
+        self.linear_curve
+            .store(curve == LuminosityCurve::Linear, Ordering::Relaxed);
+    }
+
+    /// Stop the animation thread and wait for its current frame to finish.
+    fn stop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    fn start(
+        &mut self,
+        ctrls: SharedControllers,
+        targets: Vec<AnimTarget>,
+        luminosity: u8,
+        curve: LuminosityCurve,
+    ) {
+        self.stop();
+        if targets.is_empty() {
+            return;
+        }
+        self.set_level(luminosity, curve);
+        let generation = self.generation.load(Ordering::SeqCst);
+        let gen_flag = Arc::clone(&self.generation);
+        let lum = Arc::clone(&self.luminosity);
+        let linear = Arc::clone(&self.linear_curve);
+        self.handle = std::thread::Builder::new()
+            .name("argbfy-animator".into())
+            .spawn(move || {
+                let started = Instant::now();
+                while gen_flag.load(Ordering::SeqCst) == generation {
+                    let pct = lum.load(Ordering::Relaxed);
+                    let curve = if linear.load(Ordering::Relaxed) {
+                        LuminosityCurve::Linear
+                    } else {
+                        LuminosityCurve::Perceptual
+                    };
+                    let t = started.elapsed().as_secs_f64();
+                    {
+                        let mut guard = match ctrls.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        for target in &targets {
+                            if gen_flag.load(Ordering::SeqCst) != generation {
+                                break;
+                            }
+                            let Some(ctrl) = guard.get_mut(target.device) else {
+                                continue;
+                            };
+                            let counts: Vec<usize> =
+                                ctrl.zones().iter().map(|z| z.leds_count).collect();
+                            for (zi, count) in counts.into_iter().enumerate() {
+                                if target.zone.is_some_and(|z| z != zi) || count == 0 {
+                                    continue;
+                                }
+                                let frame = argbfy_core::animation::render_frame(
+                                    &target.mode,
+                                    count,
+                                    t,
+                                    target.color,
+                                );
+                                let scaled = scale_colors(&frame, pct, curve);
+                                if let Err(e) = ctrl.set_zone_leds(zi, &scaled) {
+                                    eprintln!("[daemon] animation frame failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(
+                        argbfy_core::animation::FRAME_INTERVAL_MS,
+                    ));
+                }
+            })
+            .ok();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AnimTarget {
+    device: usize,
+    zone: Option<usize>,
+    mode: String,
+    color: Option<Rgb>,
+}
+
+/// (mode, color, device, zone) of a hardware-effect lighting action.
+type HardwareModeAction = (String, Option<Rgb>, Option<usize>, Option<usize>);
+
+/// Hardware mode a lighting action leaves active, if it is a hardware effect.
+fn hardware_mode_of(action: &LastAction) -> Option<HardwareModeAction> {
+    match action {
+        LastAction::Mode {
+            mode,
+            color,
+            device,
+        } => Some((mode.clone(), *color, *device, None)),
+        LastAction::Profile {
+            profile,
+            device,
+            zone,
+        } => match find_profile(profile).map(|p| p.effect) {
+            Some(ProfileEffect::HardwareMode { mode, color }) => {
+                Some((mode, color, *device, *zone))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Controllers among the targets whose active hardware mode cannot be dimmed
+/// by hardware and can be rendered in software.
+fn software_dim_targets(
+    ctrls: &[Box<dyn RgbController>],
+    mode: &str,
+    color: Option<Rgb>,
+    device: Option<usize>,
+    zone: Option<usize>,
+) -> Vec<AnimTarget> {
+    let mut out = Vec::new();
+    for (i, ctrl) in ctrls.iter().enumerate() {
+        if device.is_some_and(|d| d != i) {
+            continue;
+        }
+        let Some(mi) = ctrl.find_mode(mode) else {
+            continue;
+        };
+        let m = &ctrl.modes()[mi];
+        if m.name.eq_ignore_ascii_case("off") || m.name.eq_ignore_ascii_case("direct") {
+            continue;
+        }
+        let caps = m.capabilities;
+        let color_dimmable = caps.mode_specific_color && color.is_some();
+        if !caps.hardware_brightness
+            && !color_dimmable
+            && argbfy_core::animation::is_renderable(&m.name)
+        {
+            out.push(AnimTarget {
+                device: i,
+                zone,
+                mode: m.name.clone(),
+                color,
+            });
+        }
+    }
+    out
+}
+
+fn lock_ctrls(
+    shared: &SharedControllers,
+) -> std::sync::MutexGuard<'_, Vec<Box<dyn RgbController>>> {
+    match shared.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 /// Last lighting command applied through the daemon, replayed by SetLuminosity.
 #[derive(Debug, Clone)]
 enum LastAction {
@@ -799,11 +993,12 @@ fn run_daemon(
         let _ = std::fs::remove_file(socket_path);
     }
     let mut config = initial_config.clone();
-    let mut ctrls = detect_direct(&config)?;
+    let shared_ctrls: SharedControllers = Arc::new(Mutex::new(detect_direct(&config)?));
+    let mut animator = SoftwareAnimator::new();
     println!(
         "argbfy daemon starting on {} ({} controller(s) detected)",
         socket_path.display(),
-        ctrls.len()
+        lock_ctrls(&shared_ctrls).len()
     );
 
     let startup_owned: Option<String> = startup_profile
@@ -819,10 +1014,11 @@ fn run_daemon(
     });
 
     if let Some(prof_name) = startup_profile {
+        let mut ctrls_guard = lock_ctrls(&shared_ctrls);
         match apply_profile_to_controllers(
-            &mut ctrls,
+            &mut ctrls_guard[..],
             prof_name,
-            None,
+            Some(active_luminosity),
             config.luminosity_curve,
             None,
         ) {
@@ -839,6 +1035,18 @@ fn run_daemon(
     #[cfg(not(unix))]
     let listener = TcpListener::bind(("127.0.0.1", argbfy_core::ipc::DEFAULT_TCP_PORT))
         .map_err(|e| e.to_string())?;
+    if active_profile.is_some() {
+        if let Some(action) = last_action.clone() {
+            reconcile_animator(
+                &mut animator,
+                &shared_ctrls,
+                Some(&action),
+                active_luminosity,
+                config.luminosity_curve,
+            );
+        }
+    }
+
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
@@ -868,13 +1076,28 @@ fn run_daemon(
         };
 
         let mut should_exit = false;
+        let changes_lighting = !matches!(
+            req,
+            DaemonRequest::Ping | DaemonRequest::List | DaemonRequest::Status
+        );
+        // Brightness-only changes while software dimming runs are applied atomically
+        // so the animation keeps running without a restart.
+        let live_level_update = matches!(
+            req,
+            DaemonRequest::SetLuminosity { luminosity, .. }
+                if animator.handle.is_some() && luminosity > 0 && luminosity < 100
+        );
+        if changes_lighting && !live_level_update {
+            animator.stop();
+        }
+        let mut ctrls_guard = lock_ctrls(&shared_ctrls);
         let resp = match req {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                devices: ctrls.len(),
+                devices: ctrls_guard.len(),
             },
             DaemonRequest::List => DaemonResponse::Devices {
-                devices: ctrls
+                devices: ctrls_guard
                     .iter()
                     .enumerate()
                     .map(|(i, c)| c.snapshot(i))
@@ -882,7 +1105,7 @@ fn run_daemon(
             },
             DaemonRequest::Status => DaemonResponse::State {
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                devices: ctrls
+                devices: ctrls_guard
                     .iter()
                     .enumerate()
                     .map(|(i, c)| c.snapshot(i))
@@ -908,11 +1131,16 @@ fn run_daemon(
                 };
                 config.luminosity_curve = curve;
                 let result = match (device, zone) {
-                    (Some(d), Some(z)) => {
-                        apply_profile_to_zone(&mut ctrls, &profile, effective_lum, curve, d, z)
-                    }
+                    (Some(d), Some(z)) => apply_profile_to_zone(
+                        &mut ctrls_guard[..],
+                        &profile,
+                        effective_lum,
+                        curve,
+                        d,
+                        z,
+                    ),
                     _ => apply_profile_to_controllers(
-                        &mut ctrls,
+                        &mut ctrls_guard[..],
                         &profile,
                         effective_lum,
                         curve,
@@ -945,7 +1173,13 @@ fn run_daemon(
                 device,
                 zone,
             } => match apply_gradient_to_controllers(
-                &mut ctrls, &palette, cycle_leds, luminosity, curve, device, zone,
+                &mut ctrls_guard[..],
+                &palette,
+                cycle_leds,
+                luminosity,
+                curve,
+                device,
+                zone,
             ) {
                 Ok(message) => {
                     active_profile = Some("Custom gradient".to_string());
@@ -963,6 +1197,16 @@ fn run_daemon(
                 }
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::SetLuminosity { luminosity, curve } if live_level_update => {
+                let lum = luminosity.min(100);
+                config.luminosity_curve = curve;
+                animator.set_level(lum, curve);
+                active_luminosity = lum;
+                DaemonResponse::Ok {
+                    message: format!("Luminosity set to {lum}% (software dimming)"),
+                    warnings: Vec::new(),
+                }
+            }
             DaemonRequest::SetLuminosity { luminosity, curve } => {
                 let lum = luminosity.min(100);
                 config.luminosity_curve = curve;
@@ -973,11 +1217,16 @@ fn run_daemon(
                         zone,
                         ..
                     }) => match (device, zone) {
-                        (Some(d), Some(z)) => {
-                            apply_profile_to_zone(&mut ctrls, &profile, Some(lum), curve, d, z)
-                        }
+                        (Some(d), Some(z)) => apply_profile_to_zone(
+                            &mut ctrls_guard[..],
+                            &profile,
+                            Some(lum),
+                            curve,
+                            d,
+                            z,
+                        ),
                         _ => apply_profile_to_controllers(
-                            &mut ctrls,
+                            &mut ctrls_guard[..],
                             &profile,
                             Some(lum),
                             curve,
@@ -989,8 +1238,15 @@ fn run_daemon(
                         device,
                         zone,
                         ..
-                    }) => apply_color_to_controllers(&mut ctrls, color, lum, curve, device, zone)
-                        .map(|m| (m, Vec::new())),
+                    }) => apply_color_to_controllers(
+                        &mut ctrls_guard[..],
+                        color,
+                        lum,
+                        curve,
+                        device,
+                        zone,
+                    )
+                    .map(|m| (m, Vec::new())),
                     Some(LastAction::Gradient {
                         palette,
                         cycle_leds,
@@ -998,7 +1254,13 @@ fn run_daemon(
                         zone,
                         ..
                     }) => apply_gradient_to_controllers(
-                        &mut ctrls, &palette, cycle_leds, lum, curve, device, zone,
+                        &mut ctrls_guard[..],
+                        &palette,
+                        cycle_leds,
+                        lum,
+                        curve,
+                        device,
+                        zone,
                     )
                     .map(|m| (m, Vec::new())),
                     Some(LastAction::Mode {
@@ -1006,7 +1268,7 @@ fn run_daemon(
                         color,
                         device,
                     }) => apply_mode_to_controllers(
-                        &mut ctrls,
+                        &mut ctrls_guard[..],
                         &mode,
                         color,
                         Some(lum),
@@ -1018,7 +1280,13 @@ fn run_daemon(
                             .startup_profile
                             .clone()
                             .unwrap_or_else(|| "Dark Zero".to_string());
-                        apply_profile_to_controllers(&mut ctrls, &name, Some(lum), curve, None)
+                        apply_profile_to_controllers(
+                            &mut ctrls_guard[..],
+                            &name,
+                            Some(lum),
+                            curve,
+                            None,
+                        )
                     }
                 };
                 match result {
@@ -1034,12 +1302,12 @@ fn run_daemon(
             }
             DaemonRequest::ReloadDevices => {
                 config = AppConfig::load();
-                drop(std::mem::take(&mut ctrls));
+                drop(std::mem::take(&mut *ctrls_guard));
                 match detect_direct(&config) {
                     Ok(fresh) => {
-                        ctrls = fresh;
+                        *ctrls_guard = fresh;
                         DaemonResponse::Ok {
-                            message: format!("Reloaded {} controller(s)", ctrls.len()),
+                            message: format!("Reloaded {} controller(s)", ctrls_guard.len()),
                             warnings: Vec::new(),
                         }
                     }
@@ -1053,8 +1321,14 @@ fn run_daemon(
                 device,
                 zone,
             } => {
-                match apply_color_to_controllers(&mut ctrls, color, luminosity, curve, device, zone)
-                {
+                match apply_color_to_controllers(
+                    &mut ctrls_guard[..],
+                    color,
+                    luminosity,
+                    curve,
+                    device,
+                    zone,
+                ) {
                     Ok(message) => {
                         active_profile = Some(format!("Color {color}"));
                         last_action = Some(LastAction::Color {
@@ -1079,7 +1353,7 @@ fn run_daemon(
             } => {
                 let eff_lum = luminosity.or(Some(active_luminosity));
                 match apply_mode_to_controllers(
-                    &mut ctrls,
+                    &mut ctrls_guard[..],
                     &mode,
                     color,
                     eff_lum,
@@ -1102,7 +1376,7 @@ fn run_daemon(
                 }
             }
             DaemonRequest::ResizeZone { device, zone, size } => {
-                match resize_and_persist(&mut ctrls, &mut config, device, zone, size) {
+                match resize_and_persist(&mut ctrls_guard[..], &mut config, device, zone, size) {
                     Ok(message) => DaemonResponse::Ok {
                         message,
                         warnings: Vec::new(),
@@ -1118,14 +1392,58 @@ fn run_daemon(
                 }
             }
         };
+        drop(ctrls_guard);
+        if changes_lighting && !should_exit && !live_level_update {
+            reconcile_animator(
+                &mut animator,
+                &shared_ctrls,
+                last_action.as_ref(),
+                active_luminosity,
+                config.luminosity_curve,
+            );
+        }
+        // Software dimming applies luminosity to hardware modes, so drop the
+        // "cannot be applied" warnings in that case.
+        let mut resp = resp;
+        if animator.handle.is_some() {
+            if let DaemonResponse::Ok { warnings, .. } = &mut resp {
+                warnings.retain(|w| {
+                    !w.contains("cannot be applied")
+                        && !w.contains("does not support luminosity scaling")
+                });
+            }
+        }
         let _ = write_resp(&mut stream, &resp);
         if should_exit {
             break;
         }
     }
 
+    animator.stop();
     let _ = std::fs::remove_file(socket_path);
     Ok(())
+}
+
+/// Start, keep, or stop software dimming for the current lighting action.
+fn reconcile_animator(
+    animator: &mut SoftwareAnimator,
+    shared: &SharedControllers,
+    action: Option<&LastAction>,
+    luminosity: u8,
+    curve: LuminosityCurve,
+) {
+    let targets = match action.and_then(hardware_mode_of) {
+        Some((mode, color, device, zone)) if luminosity > 0 && luminosity < 100 => {
+            let guard = lock_ctrls(shared);
+            software_dim_targets(&guard, &mode, color, device, zone)
+        }
+        _ => Vec::new(),
+    };
+    if targets.is_empty() {
+        animator.stop();
+    } else {
+        animator.start(Arc::clone(shared), targets, luminosity, curve);
+    }
 }
 
 fn write_resp(stream: &mut impl Write, resp: &DaemonResponse) -> std::io::Result<()> {

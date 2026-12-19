@@ -298,7 +298,11 @@ impl ArgbfyApp {
                     paint_ring(ui.painter(), rect);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("ARGBfy").size(22.0).strong());
-                        ui.label(RichText::new("RGB / ARGB utility").size(11.0).color(MUTED));
+                        ui.label(
+                            RichText::new("RGB / ARGB controller")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
                     });
                 });
                 ui.add_space(14.0);
@@ -336,7 +340,7 @@ impl ArgbfyApp {
                 ui.add_space(16.0);
 
                 for (tab, label) in [
-                    (Tab::Studio, "Lighting Studio"),
+                    (Tab::Studio, "Lighting"),
                     (Tab::Profiles, "Profiles"),
                     (Tab::Devices, "Devices & Zones"),
                     (Tab::Settings, "Settings & System"),
@@ -463,10 +467,10 @@ impl ArgbfyApp {
     }
 
     fn studio(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Lighting Studio");
+        ui.heading("Lighting");
         ui.label(
             RichText::new(
-                "Configure colors, gradients and hardware effects per controller or per zone.",
+                "Set solid colors, gradients, and hardware effects per controller or zone.",
             )
             .color(MUTED),
         );
@@ -1611,7 +1615,7 @@ impl ArgbfyApp {
                         ui.label(RichText::new("ARGBfy").size(24.0).strong());
                         ui.label(
                             RichText::new(
-                                "Standalone multi-vendor RGB/ARGB hardware controller with luminosity control and profiles",
+                                "Multi-vendor RGB/ARGB controller for Linux and Windows.",
                             )
                             .color(MUTED),
                         );
@@ -1651,7 +1655,7 @@ impl ArgbfyApp {
                         ui.end_row();
                         ui.label(RichText::new("Privacy / Offline").color(MUTED));
                         ui.label(
-                            "100% local assets; GitHub Releases is contacted only when you click Check for Updates.",
+                            "All assets are bundled. GitHub Releases is contacted only when you check for updates.",
                         );
                         ui.end_row();
                     });
@@ -1668,7 +1672,7 @@ impl ArgbfyApp {
                 ui.label(RichText::new("Updates").size(17.0).strong());
                 ui.label(
                     RichText::new(
-                        "Check GitHub Releases on demand. Downloads are verified against SHA256SUMS when provided and require your confirmation before installing.",
+                        "Checks GitHub Releases only on request. Downloads are verified against SHA256SUMS and installed only after confirmation.",
                     )
                     .size(12.0)
                     .color(MUTED),

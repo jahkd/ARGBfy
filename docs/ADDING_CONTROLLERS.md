@@ -1,8 +1,8 @@
-# Adding New RGB/ARGB Controllers to ARGBfy
+# Adding Controllers
 
-This guide walks through adding a new USB HID or networked RGB/ARGB controller to `argbfy-core`.
+How to add a USB HID or network RGB/ARGB controller to `argbfy-core`.
 
-## 1. Capture & Understand the Protocol
+## 1. Identify the Protocol
 
 Before writing code, identify:
 - **USB VID:PID** and **HID interface / usage_page / usage** (via `lsusb -v` or `hidraw` descriptor inspection). On multi-interface devices like ASUS `0b05:19af`, always match `usage_page` + `usage` so unrelated interfaces are ignored.
@@ -21,8 +21,8 @@ Create `crates/argbfy-core/src/drivers/<vendor>.rs`:
    - `open(dev, transport)` opens `transport.open_path(&dev.path)?` and returns `Box<dyn RgbController>`.
 3. Implement `RgbController`:
    - `info()`, `zones()`, `modes()`, `active_mode()`, `resize_zone()`.
-   - `set_mode(mode_idx, color, brightness_pct)` — accurately set `ModeCapabilities` (`mode_specific_color`, `hardware_brightness`) so the CLI/GUI warn users when a hardware-animated mode cannot be dimmed.
-   - `set_zone_leds(zone_idx, colors)` — guard `colors.is_empty()`, ensure the controller is in Direct mode if transitioning from a hardware effect, chunk LEDs cleanly (handling >255 LED offset overflow if applicable), and send the apply/commit packet.
+   - `set_mode(mode_idx, color, brightness_pct)`: set `ModeCapabilities` (`mode_specific_color`, `hardware_brightness`) so the CLI/GUI warn users when a hardware-animated mode cannot be dimmed.
+   - `set_zone_leds(zone_idx, colors)`: guard `colors.is_empty()`, switch to Direct mode when leaving a hardware effect, chunk LEDs across packets (including the >255 LED offset overflow where applicable), and send the apply/commit packet.
 
 ## 3. Register the Driver
 
@@ -30,7 +30,7 @@ In `crates/argbfy-core/src/drivers/mod.rs`:
 - Export `pub mod <vendor>;`
 - Add `Box::new(<vendor>::<Vendor>Driver)` inside `DriverRegistry::new()`.
 
-This automatically registers the controller for detection, `argbfy drivers`, and `argbfy udev` rule generation!
+This automatically registers the controller for detection, `argbfy drivers`, and `argbfy udev` rule generation.
 
 ## 4. Write Mock Transport Tests
 

@@ -1,6 +1,6 @@
 # Contributing to ARGBfy
 
-Contributions are welcome -- whether bug fixes, new controller drivers, packaging improvements, or documentation updates.
+Bug fixes, controller drivers, packaging changes, and documentation updates are accepted as pull requests.
 
 ## Development Setup
 
@@ -31,6 +31,6 @@ cargo test --workspace
 
 ## Further Reading
 
-- [Adding New Controllers](docs/ADDING_CONTROLLERS.md)
+- [Adding Controllers](docs/ADDING_CONTROLLERS.md)
 - [Development & Architecture Guide](docs/DEVELOPMENT.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

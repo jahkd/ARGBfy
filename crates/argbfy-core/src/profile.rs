@@ -129,6 +129,14 @@ impl Profile {
                 }
             }
             ProfileEffect::HardwareMode { mode, color } => {
+                if effective_lum == 0 {
+                    // 0% luminosity always turns LEDs off, including hardware-animated modes.
+                    let total = ctrl.total_leds();
+                    if total > 0 {
+                        ctrl.set_all_leds(&vec![Rgb::BLACK; total])?;
+                    }
+                    return Ok(None);
+                }
                 let mode_idx = ctrl.find_mode(mode).ok_or_else(|| {
                     ControllerError::UnsupportedMode(mode.clone(), ctrl.info().name.clone())
                 })?;
@@ -295,15 +303,14 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "Dark Zero".into(),
             category: ProfileCategory::Utility,
-            description: "All LEDs explicitly zeroed (#000000) in Direct mode across every channel"
-                .into(),
+            description: "All LEDs off (#000000), Direct mode".into(),
             effect: ProfileEffect::Solid { color: Rgb::BLACK },
             luminosity: 100,
         },
         Profile {
             name: "warm-white".into(),
             category: ProfileCategory::Utility,
-            description: "Soft warm white ambient glow (#FFCC88)".into(),
+            description: "Warm white (#FFCC88)".into(),
             effect: ProfileEffect::Solid {
                 color: hex("#FFCC88"),
             },
@@ -312,7 +319,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "cool-cyan".into(),
             category: ProfileCategory::Utility,
-            description: "Clean icy cyan static illumination (#00D4FF)".into(),
+            description: "Cyan (#00D4FF)".into(),
             effect: ProfileEffect::Solid {
                 color: hex("#00D4FF"),
             },
@@ -321,7 +328,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "night-red".into(),
             category: ProfileCategory::Utility,
-            description: "Low-glare dark red night mode (#440000)".into(),
+            description: "Dark red (#440000), low brightness".into(),
             effect: ProfileEffect::Solid {
                 color: hex("#440000"),
             },
@@ -331,7 +338,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "aurora".into(),
             category: ProfileCategory::Gradient,
-            description: "Northern lights emerald, teal, and violet gradient".into(),
+            description: "Emerald, teal, and violet gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#00FF87"),
@@ -346,7 +353,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "cyberpunk".into(),
             category: ProfileCategory::Gradient,
-            description: "Neon magenta, electric cyan, and deep violet".into(),
+            description: "Magenta, cyan, and violet gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#FF0099"),
@@ -361,7 +368,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "dracula".into(),
             category: ProfileCategory::Gradient,
-            description: "Dracula theme purple, pink, and cyan accents".into(),
+            description: "Dracula palette: purple, pink, and cyan".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#BD93F9"),
@@ -376,7 +383,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "lava".into(),
             category: ProfileCategory::Gradient,
-            description: "Molten crimson, ember orange, and volcanic gold".into(),
+            description: "Crimson, orange, and gold gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#8B0000"),
@@ -391,7 +398,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "matrix".into(),
             category: ProfileCategory::Gradient,
-            description: "Phosphor terminal greens from deep forest to neon lime".into(),
+            description: "Dark green to lime gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#003B00"),
@@ -406,7 +413,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "nord".into(),
             category: ProfileCategory::Gradient,
-            description: "Arctic frost blues and slate cyan from the Nord palette".into(),
+            description: "Nord palette: blues and slate cyan".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#88C0D0"),
@@ -421,7 +428,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "ocean".into(),
             category: ProfileCategory::Gradient,
-            description: "Deep abyssal blue transitioning to bioluminescent aqua".into(),
+            description: "Deep blue to aqua gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#001D6E"),
@@ -436,7 +443,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "sunset".into(),
             category: ProfileCategory::Gradient,
-            description: "Warm sunset orange, coral pink, and twilight purple".into(),
+            description: "Orange, coral, and purple gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#FF4500"),
@@ -451,7 +458,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "synthwave".into(),
             category: ProfileCategory::Gradient,
-            description: "80s outrun hot pink, ultraviolet, and laser blue".into(),
+            description: "Hot pink, violet, and blue gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#FF1E8E"),
@@ -466,7 +473,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "vaporwave".into(),
             category: ProfileCategory::Gradient,
-            description: "Pastel bubblegum pink, lavender, and mint teal".into(),
+            description: "Pastel pink, lavender, and mint gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![
                     hex("#FF71CE"),
@@ -482,7 +489,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "motherboard-default".into(),
             category: ProfileCategory::Animated,
-            description: "Stock motherboard hardware Rainbow effect".into(),
+            description: "Motherboard default hardware Rainbow effect".into(),
             effect: ProfileEffect::HardwareMode {
                 mode: "Rainbow".into(),
                 color: None,
@@ -492,7 +499,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "rainbow".into(),
             category: ProfileCategory::Animated,
-            description: "Hardware Rainbow wave across all channels".into(),
+            description: "Hardware Rainbow effect".into(),
             effect: ProfileEffect::HardwareMode {
                 mode: "Rainbow".into(),
                 color: None,
@@ -502,7 +509,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "spectrum-cycle".into(),
             category: ProfileCategory::Animated,
-            description: "Smooth hardware Spectrum Cycle across the full hue wheel".into(),
+            description: "Hardware Spectrum Cycle effect".into(),
             effect: ProfileEffect::HardwareMode {
                 mode: "Spectrum Cycle".into(),
                 color: None,
@@ -512,7 +519,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "breathing-blue".into(),
             category: ProfileCategory::Animated,
-            description: "Hardware Breathing pulse in cobalt blue (#0066FF)".into(),
+            description: "Hardware Breathing effect in blue (#0066FF)".into(),
             effect: ProfileEffect::HardwareMode {
                 mode: "Breathing".into(),
                 color: Some(hex("#0066FF")),
@@ -522,7 +529,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         Profile {
             name: "gentle-transition".into(),
             category: ProfileCategory::Animated,
-            description: "Hardware Gentle Transition slow color fade".into(),
+            description: "Hardware Gentle Transition effect".into(),
             effect: ProfileEffect::HardwareMode {
                 mode: "Gentle Transition".into(),
                 color: None,
