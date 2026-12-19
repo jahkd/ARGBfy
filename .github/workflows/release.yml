@@ -18,9 +18,12 @@ jobs:
   build-linux-x86_64:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout SHA-256 repository
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+        run: |
+          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git checkout "${MANUAL_TAG:-$GITHUB_SHA}"
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
