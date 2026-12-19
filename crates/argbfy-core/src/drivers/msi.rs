@@ -272,9 +272,7 @@ impl RgbController for MsiMysticLightController {
             self.brightness = b.min(100);
         }
         if let Some(c) = color {
-            for zc in &mut self.zone_colors {
-                *zc = c;
-            }
+            self.zone_colors.fill(c);
         }
         self.flush_feature_report(mode.value as u8)
     }
