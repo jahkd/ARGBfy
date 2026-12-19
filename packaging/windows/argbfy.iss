@@ -2,7 +2,7 @@
 ; Build with: iscc /DAppVersion=1.0.1 /DAppArch=x86_64 /DBinDir=..\..\target\x86_64-pc-windows-msvc\release packaging\windows\argbfy.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 #ifndef AppArch
   #define AppArch "x86_64"

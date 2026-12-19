@@ -4,6 +4,14 @@ All notable changes to ARGBfy are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-19
+
+### Added
+- Fully CI-driven multi-arch release: Linux x86_64 and aarch64 (.tar.gz, .deb, .rpm, .AppImage), Windows x86_64 and aarch64 (portable .zip and Inno Setup installer), per-asset .sha256 files, and combined SHA256SUMS / SHA256SUMS.txt.
+
+### Changed
+- Replaces the manually published v1.0.1 release; old releases and tags were removed.
+
 ## [1.0.1] - 2026-12-19
 
 ### Added
