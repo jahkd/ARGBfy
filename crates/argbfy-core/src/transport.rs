@@ -1513,10 +1513,9 @@ mod windows_pawnio {
                     std::io::Error::last_os_error()
                 )));
             }
-            for (idx, chunk) in out_bytes.chunks_exact(8).enumerate() {
-                if idx < outputs.len() {
-                    outputs[idx] = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
-                }
+            let (chunks, _) = out_bytes.as_chunks::<8>();
+            for (dst, chunk) in outputs.iter_mut().zip(chunks.iter()) {
+                *dst = u64::from_le_bytes(*chunk);
             }
             Ok(())
         }
