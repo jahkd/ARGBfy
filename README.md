@@ -1,13 +1,6 @@
 # ARGBfy
 
-Standalone, open-source multi-vendor RGB/ARGB hardware controller for Linux with perceptual luminosity control, 19 built-in lighting profiles, a Unix-socket daemon, a native desktop GUI, and a GNOME top-bar tray icon.
-
-## About
-
-- **Author:** Jahanzaib Durrani (<me@jahanzaibdurrani.com>)
-- **Repository:** <https://github.com/jahkd/ARGBfy>
-- **License:** MIT
-- **Privacy & Offline-first:** 100% local embedded UI assets (icons & fonts). ARGBfy never phones home on startup; GitHub Releases is contacted **only** when you explicitly click **Check for Updates** in the GUI or run \`argbfy upgrade\` on the CLI.
+Standalone, open-source multi-vendor RGB/ARGB hardware controller for Linux and Windows with perceptual luminosity control, 19 built-in lighting profiles, a Unix-socket daemon, a native desktop GUI, and a GNOME top-bar tray icon.
 
 ## Architecture Overview
 
