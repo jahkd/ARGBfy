@@ -203,6 +203,7 @@ impl RgbController for CorsairController {
                 self.info.name.clone(),
             ));
         }
+        let mode_val = self.modes[mode_idx].value as u8;
         self.active_mode = mode_idx;
         if let Some(c) = color {
             let counts: Vec<usize> = self.zones.iter().map(|z| z.leds_count).collect();
@@ -211,6 +212,11 @@ impl RgbController for CorsairController {
                     self.set_zone_leds(zi, &vec![c; cnt])?;
                 }
             }
+        } else {
+            for ch in 0..self.zones.len() as u8 {
+                self.send_simple(CMD_SET_PORT_STATE, ch, mode_val)?;
+            }
+            self.send_simple(CMD_COMMIT_LED, 0xFF, 0x00)?;
         }
         Ok(())
     }
@@ -218,6 +224,9 @@ impl RgbController for CorsairController {
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx >= self.zones.len() {
             return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
+        }
+        if colors.is_empty() {
+            return Ok(());
         }
         let ch = zone_idx as u8;
         self.send_simple(CMD_CLEAR_LED, ch, 0x00)?;

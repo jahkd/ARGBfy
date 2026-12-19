@@ -122,7 +122,7 @@ impl NzxtController {
             modes: vec![
                 Mode::direct(0),
                 Mode::hardware_effect("Static", 0x00, true),
-                Mode::hardware_effect("Breathing", 0x02, true),
+                Mode::hardware_effect("Breathing", 0x07, true),
                 Mode::hardware_effect("Spectrum Wave", 0x02, false),
                 Mode::hardware_effect("Off", 0xFF, false),
             ],
@@ -200,6 +200,9 @@ impl RgbController for NzxtController {
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx >= self.zones.len() {
             return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
+        }
+        if colors.is_empty() {
+            return Ok(());
         }
         let ch_mask = 1u8 << (zone_idx as u8);
         for (chunk_idx, chunk) in colors.chunks(LEDS_PER_CHUNK).enumerate() {

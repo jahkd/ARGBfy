@@ -208,6 +208,27 @@ impl RgbController for GigabyteFusionController {
         if zone_idx >= self.zones.len() {
             return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
         }
+        if colors.is_empty() {
+            return Ok(());
+        }
+        if zone_idx >= 2 {
+            // Non-addressable motherboard zones use static header reports (0x20 + hdr) + apply
+            let hdr = (zone_idx - 2) as u8;
+            let c = colors[0];
+            let mut pkt = [0u8; REPORT_LEN];
+            pkt[0] = REPORT_ID;
+            pkt[1] = 0x20 + hdr;
+            pkt[2] = 1u8 << hdr;
+            pkt[11] = 0x01; // Static
+            pkt[12] = self.brightness;
+            pkt[14] = c.b;
+            pkt[15] = c.g;
+            pkt[16] = c.r;
+            self.handle.send_feature_report(&pkt)?;
+            self.send_apply()?;
+            self.active_mode = 0;
+            return Ok(());
+        }
         let header_cmd = if zone_idx == 0 { 0x58 } else { 0x59 };
         let mut offset = 0usize;
         while offset < colors.len() {

@@ -249,8 +249,26 @@ impl Profile {
 }
 
 /// Delete a saved profile JSON file by name. Built-in presets can be re-created with 'profile init'.
+pub fn validate_profile_name(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed == "."
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(ControllerError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid profile name '{name}'"),
+        )));
+    }
+    Ok(trimmed)
+}
+
 pub fn delete_profile(name: &str) -> Result<bool> {
-    let path = AppConfig::profiles_dir().join(format!("{}.json", name.trim()));
+    let safe = validate_profile_name(name)?;
+    let path = AppConfig::profiles_dir().join(format!("{safe}.json"));
     if path.is_file() {
         std::fs::remove_file(path)?;
         Ok(true)
@@ -516,8 +534,9 @@ pub fn builtin_profiles() -> Vec<Profile> {
 
 /// Save a profile as JSON in dir/<name>.json.
 pub fn save_profile_to(dir: &Path, profile: &Profile) -> Result<PathBuf> {
+    let safe = validate_profile_name(&profile.name)?;
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{}.json", profile.name));
+    let path = dir.join(format!("{safe}.json"));
     let json = serde_json::to_string_pretty(profile)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&path, json)?;

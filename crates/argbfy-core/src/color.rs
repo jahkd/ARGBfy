@@ -1,12 +1,17 @@
 //! Color primitives, color space conversions, cyclic gradient interpolation,
-//! and perceptual (gamma-aware) or linear luminosity scaling.
+//! and perceptual (gamma-aware LED PWM) or linear luminosity scaling.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
 
-/// Perceptual gamma used for sRGB-like luminosity scaling.
+/// Perceptual LED dimming gamma.
+///
+/// WS2812B / ARGB LEDs drive linear PWM duty cycles from 0..255, while human
+/// brightness perception follows an approximate power law (gamma ~2.2).
+/// Scaling PWM by factor.powf(2.2) makes 50% look roughly half as bright
+/// as 100% and 10% produce a gentle low-glare glow.
 pub const PERCEPTUAL_GAMMA: f64 = 2.2;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -19,10 +24,10 @@ pub enum ColorParseError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LuminosityCurve {
-    /// Gamma-aware perceptual scaling (gamma = 2.2).
+    /// Gamma-aware perceptual LED dimming (channel * (percent/100)^2.2).
     #[default]
     Perceptual,
-    /// Straight linear RGB channel multiplication.
+    /// Straight linear RGB channel multiplication (channel * percent/100).
     Linear,
 }
 
@@ -72,18 +77,15 @@ impl Rgb {
             return self;
         }
         let factor = f64::from(clamped) / 100.0;
+        let pwm_scale = match curve {
+            LuminosityCurve::Linear => factor,
+            LuminosityCurve::Perceptual => factor.powf(PERCEPTUAL_GAMMA),
+        };
         let scale_ch = |ch: u8| -> u8 {
             if ch == 0 {
                 return 0;
             }
-            let out = match curve {
-                LuminosityCurve::Linear => f64::from(ch) * factor,
-                LuminosityCurve::Perceptual => {
-                    let norm = f64::from(ch) / 255.0;
-                    255.0 * (norm.powf(PERCEPTUAL_GAMMA) * factor).powf(1.0 / PERCEPTUAL_GAMMA)
-                }
-            };
-            out.round().clamp(0.0, 255.0) as u8
+            (f64::from(ch) * pwm_scale).round().clamp(0.0, 255.0) as u8
         };
         Self {
             r: scale_ch(self.r),
@@ -283,41 +285,90 @@ mod tests {
     fn parses_hex_colors() {
         assert_eq!("#FF00AA".parse::<Rgb>().unwrap(), Rgb::new(255, 0, 170));
         assert_eq!("00d4ff".parse::<Rgb>().unwrap(), Rgb::new(0, 212, 255));
+        assert_eq!(" #000000 ".parse::<Rgb>().unwrap(), Rgb::BLACK);
         assert!("#12345".parse::<Rgb>().is_err());
         assert!("#GGGGGG".parse::<Rgb>().is_err());
+        assert!("".parse::<Rgb>().is_err());
     }
 
     #[test]
-    fn luminosity_scaling_bounds_and_curves() {
-        let c = Rgb::new(255, 128, 64);
-        assert_eq!(
-            c.scale_luminosity(0, LuminosityCurve::Perceptual),
-            Rgb::BLACK
+    fn luminosity_perceptual_ramp_is_monotonic_and_not_inverted() {
+        let white = Rgb::WHITE;
+        let steps = [0u8, 10, 25, 50, 75, 100];
+        let perc: Vec<u8> = steps
+            .iter()
+            .map(|&p| white.scale_luminosity(p, LuminosityCurve::Perceptual).r)
+            .collect();
+        let lin: Vec<u8> = steps
+            .iter()
+            .map(|&p| white.scale_luminosity(p, LuminosityCurve::Linear).r)
+            .collect();
+
+        assert_eq!(perc[0], 0);
+        assert_eq!(perc[5], 255);
+        assert_eq!(lin[0], 0);
+        assert_eq!(lin[5], 255);
+
+        for w in perc.windows(2) {
+            assert!(w[0] < w[1], "perceptual must strictly increase: {perc:?}");
+        }
+        for w in lin.windows(2) {
+            assert!(w[0] < w[1], "linear must strictly increase: {lin:?}");
+        }
+
+        // Perceptual LED dimming (gamma 2.2): 10% -> 2, 25% -> 12, 50% -> 55, 75% -> 135
+        assert!(perc[1] <= 5, "10% perceptual should be subtle: {}", perc[1]);
+        assert!(
+            perc[2] > perc[1] && perc[2] <= 20,
+            "25% perceptual: {}",
+            perc[2]
         );
-        assert_eq!(c.scale_luminosity(100, LuminosityCurve::Perceptual), c);
-        assert_eq!(
-            c.scale_luminosity(50, LuminosityCurve::Linear),
-            Rgb::new(128, 64, 32)
+        assert!(
+            perc[3] >= 45 && perc[3] <= 65,
+            "50% perceptual: {}",
+            perc[3]
         );
-        let perc = c.scale_luminosity(50, LuminosityCurve::Perceptual);
-        assert!(perc.r > 128 && perc.r < 255);
+        assert!(
+            perc[4] >= 125 && perc[4] <= 145,
+            "75% perceptual: {}",
+            perc[4]
+        );
+
+        assert_eq!(lin, vec![0, 26, 64, 128, 191, 255]);
+        assert_eq!(
+            white.scale_luminosity(255, LuminosityCurve::Perceptual),
+            white
+        );
     }
 
     #[test]
     fn hsv_and_hsl_roundtrip() {
-        let orig = Rgb::new(0, 212, 255);
-        let from_hsv = orig.to_hsv().to_rgb();
-        let from_hsl = orig.to_hsl().to_rgb();
-        assert!((i16::from(orig.r) - i16::from(from_hsv.r)).abs() <= 1);
-        assert!((i16::from(orig.g) - i16::from(from_hsv.g)).abs() <= 1);
-        assert!((i16::from(orig.b) - i16::from(from_hsv.b)).abs() <= 1);
-        assert!((i16::from(orig.r) - i16::from(from_hsl.r)).abs() <= 1);
-        assert!((i16::from(orig.g) - i16::from(from_hsl.g)).abs() <= 1);
-        assert!((i16::from(orig.b) - i16::from(from_hsl.b)).abs() <= 1);
+        for orig in [
+            Rgb::new(0, 212, 255),
+            Rgb::new(255, 0, 153),
+            Rgb::new(255, 204, 136),
+            Rgb::BLACK,
+            Rgb::WHITE,
+        ] {
+            let from_hsv = orig.to_hsv().to_rgb();
+            let from_hsl = orig.to_hsl().to_rgb();
+            assert!((i16::from(orig.r) - i16::from(from_hsv.r)).abs() <= 1);
+            assert!((i16::from(orig.g) - i16::from(from_hsv.g)).abs() <= 1);
+            assert!((i16::from(orig.b) - i16::from(from_hsv.b)).abs() <= 1);
+            assert!((i16::from(orig.r) - i16::from(from_hsl.r)).abs() <= 1);
+            assert!((i16::from(orig.g) - i16::from(from_hsl.g)).abs() <= 1);
+            assert!((i16::from(orig.b) - i16::from(from_hsl.b)).abs() <= 1);
+        }
     }
 
     #[test]
-    fn cyclic_palette_interpolation() {
+    fn cyclic_palette_interpolation_edge_cases() {
+        assert!(interpolate_palette(&[Rgb::WHITE], 0, 16).is_empty());
+        assert_eq!(interpolate_palette(&[], 3, 16), vec![Rgb::BLACK; 3]);
+        assert_eq!(
+            interpolate_palette(&[Rgb::new(10, 20, 30)], 3, 16),
+            vec![Rgb::new(10, 20, 30); 3]
+        );
         let palette = [Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)];
         let out = interpolate_palette(&palette, 4, 4);
         assert_eq!(out.len(), 4);
@@ -325,5 +376,8 @@ mod tests {
         assert_eq!(out[1], Rgb::new(128, 0, 128));
         assert_eq!(out[2], Rgb::new(0, 0, 255));
         assert_eq!(out[3], Rgb::new(128, 0, 128));
+
+        let large = interpolate_palette(&palette, 361, 16);
+        assert_eq!(large.len(), 361);
     }
 }

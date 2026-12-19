@@ -9,6 +9,7 @@ use argbfy_core::profile::{
     find_profile, init_profiles, list_profiles, save_profile_to, ProfileEffect,
 };
 use argbfy_core::transport::HidApiTransport;
+use argbfy_core::updater::{check_for_updates, install_update, UpdateCheckOutcome};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -135,6 +136,17 @@ enum Command {
     Udev,
     /// Print a ready-to-use systemd user service unit for 'argbfy daemon'.
     Systemd,
+    /// Show ARGBfy version, git commit hash, and build date.
+    Version,
+    /// Check GitHub Releases and interactively upgrade ARGBfy binaries.
+    Upgrade {
+        /// Only check whether a newer release is available without downloading.
+        #[arg(long)]
+        check: bool,
+        /// Skip the interactive confirmation prompt and install immediately.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -211,6 +223,18 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Version => {
+            println!(
+                "argbfy {} (commit {}, built {})",
+                env!("CARGO_PKG_VERSION"),
+                env!("ARGBFY_GIT_SHORT"),
+                env!("ARGBFY_BUILD_DATE")
+            );
+            println!("Full commit: {}", env!("ARGBFY_GIT_HASH"));
+            println!("Repository:  https://github.com/jahkd/ARGBfy");
+            Ok(())
+        }
+        Command::Upgrade { check, yes } => run_upgrade(check, yes),
         Command::Udev => {
             let registry = DriverRegistry::new();
             print!("{}", registry.generate_udev_rules());
@@ -401,9 +425,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             let mut ctrls = detect_direct(&config)?;
-            let msg =
-                apply_mode_to_controllers(&mut ctrls, &mode, parsed_color, luminosity, device)?;
+            let (msg, warnings) = apply_mode_to_controllers(
+                &mut ctrls,
+                &mode,
+                parsed_color,
+                luminosity,
+                config.luminosity_curve,
+                device,
+            )?;
             println!("{msg}");
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(())
         }
         Command::Zone { action } => match action {
@@ -576,13 +609,15 @@ fn apply_mode_to_controllers(
     mode_name: &str,
     color: Option<Rgb>,
     luminosity: Option<u8>,
+    curve: LuminosityCurve,
     device: Option<usize>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let indices = target_indices(ctrls.len(), device)?;
     let scaled_color = match (color, luminosity) {
-        (Some(c), Some(l)) => Some(c.scale_luminosity(l, LuminosityCurve::Perceptual)),
+        (Some(c), Some(l)) => Some(c.scale_luminosity(l, curve)),
         (c, _) => c,
     };
+    let mut warnings = Vec::new();
     for idx in &indices {
         let ctrl = ctrls[*idx].as_mut();
         let mode_idx = ctrl.find_mode(mode_name).ok_or_else(|| {
@@ -592,12 +627,26 @@ fn apply_mode_to_controllers(
                 ctrl.info().name
             )
         })?;
+        let caps = ctrl.modes()[mode_idx].capabilities;
+        if let Some(lum) = luminosity {
+            if lum < 100
+                && !caps.hardware_brightness
+                && !(caps.mode_specific_color && scaled_color.is_some())
+            {
+                warnings.push(format!(
+                    "'{}' hardware mode '{}' does not support luminosity scaling; use Direct Solid/Gradient for {}% dimming",
+                    ctrl.info().name,
+                    ctrl.modes()[mode_idx].name,
+                    lum
+                ));
+            }
+        }
         ctrl.set_mode(mode_idx, scaled_color, luminosity)
             .map_err(|e| e.to_string())?;
     }
-    Ok(format!(
-        "Set mode '{mode_name}' on {} device(s)",
-        indices.len()
+    Ok((
+        format!("Set mode '{mode_name}' on {} device(s)", indices.len()),
+        warnings,
     ))
 }
 
@@ -840,12 +889,25 @@ fn run_daemon(
                 device,
                 zone,
             } => {
+                let is_dark_zero = profile.trim().eq_ignore_ascii_case("Dark Zero");
+                // Stacked profiles inherit active_luminosity when caller omits luminosity,
+                // while Dark Zero turns LEDs off without resetting the user's luminosity setting.
+                let effective_lum = match luminosity {
+                    Some(l) => Some(l.min(100)),
+                    None if is_dark_zero => None,
+                    None => Some(active_luminosity),
+                };
+                config.luminosity_curve = curve;
                 let result = match (device, zone) {
                     (Some(d), Some(z)) => {
-                        apply_profile_to_zone(&mut ctrls, &profile, luminosity, curve, d, z)
+                        apply_profile_to_zone(&mut ctrls, &profile, effective_lum, curve, d, z)
                     }
                     _ => apply_profile_to_controllers(
-                        &mut ctrls, &profile, luminosity, curve, device,
+                        &mut ctrls,
+                        &profile,
+                        effective_lum,
+                        curve,
+                        device,
                     ),
                 };
                 match result {
@@ -857,9 +919,9 @@ fn run_daemon(
                             zone,
                         });
                         if let Some(l) = luminosity {
-                            active_luminosity = l.min(100);
-                        } else if let Some(p) = find_profile(&profile) {
-                            active_luminosity = p.luminosity.min(100);
+                            if !is_dark_zero {
+                                active_luminosity = l.min(100);
+                            }
                         }
                         DaemonResponse::Ok { message, warnings }
                     }
@@ -894,6 +956,7 @@ fn run_daemon(
             },
             DaemonRequest::SetLuminosity { luminosity, curve } => {
                 let lum = luminosity.min(100);
+                config.luminosity_curve = curve;
                 let result: Result<(String, Vec<String>), String> = match last_action.clone() {
                     Some(LastAction::Profile {
                         profile,
@@ -933,8 +996,14 @@ fn run_daemon(
                         mode,
                         color,
                         device,
-                    }) => apply_mode_to_controllers(&mut ctrls, &mode, color, Some(lum), device)
-                        .map(|m| (m, Vec::new())),
+                    }) => apply_mode_to_controllers(
+                        &mut ctrls,
+                        &mode,
+                        color,
+                        Some(lum),
+                        curve,
+                        device,
+                    ),
                     None => {
                         let name = config
                             .startup_profile
@@ -998,24 +1067,31 @@ fn run_daemon(
                 color,
                 luminosity,
                 device,
-            } => match apply_mode_to_controllers(&mut ctrls, &mode, color, luminosity, device) {
-                Ok(message) => {
-                    active_profile = Some(format!("Mode {mode}"));
-                    last_action = Some(LastAction::Mode {
-                        mode: mode.clone(),
-                        color,
-                        device,
-                    });
-                    if let Some(l) = luminosity {
-                        active_luminosity = l.min(100);
+            } => {
+                let eff_lum = luminosity.or(Some(active_luminosity));
+                match apply_mode_to_controllers(
+                    &mut ctrls,
+                    &mode,
+                    color,
+                    eff_lum,
+                    config.luminosity_curve,
+                    device,
+                ) {
+                    Ok((message, warnings)) => {
+                        active_profile = Some(format!("Mode {mode}"));
+                        last_action = Some(LastAction::Mode {
+                            mode: mode.clone(),
+                            color,
+                            device,
+                        });
+                        if let Some(l) = luminosity {
+                            active_luminosity = l.min(100);
+                        }
+                        DaemonResponse::Ok { message, warnings }
                     }
-                    DaemonResponse::Ok {
-                        message,
-                        warnings: Vec::new(),
-                    }
+                    Err(message) => DaemonResponse::Error { message },
                 }
-                Err(message) => DaemonResponse::Error { message },
-            },
+            }
             DaemonRequest::ResizeZone { device, zone, size } => {
                 match resize_and_persist(&mut ctrls, &mut config, device, zone, size) {
                     Ok(message) => DaemonResponse::Ok {
@@ -1125,5 +1201,62 @@ fn print_device_detail(d: &DeviceSnapshot) {
     for (i, m) in d.modes.iter().enumerate() {
         let active = if i == d.active_mode { "*" } else { " " };
         println!("    {active} [{i}] {}", m.name);
+    }
+}
+
+fn run_upgrade(check_only: bool, assume_yes: bool) -> Result<(), String> {
+    println!(
+        "Checking GitHub Releases for ARGBfy (current v{}, commit {})...",
+        env!("CARGO_PKG_VERSION"),
+        env!("ARGBFY_GIT_SHORT")
+    );
+    let outcome = check_for_updates().map_err(|e| e.to_string())?;
+    match outcome {
+        UpdateCheckOutcome::UpToDate { current, latest } => {
+            println!("ARGBfy is already up to date (current v{current}, latest v{latest}).");
+            Ok(())
+        }
+        UpdateCheckOutcome::UpdateAvailable(info) => {
+            println!(
+                "Update available: v{} -> v{} ({})",
+                info.current_version, info.latest_version, info.release_url
+            );
+            if !info.release_notes.trim().is_empty() {
+                let preview: String = info
+                    .release_notes
+                    .lines()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                println!("\nRelease notes:\n{preview}\n");
+            }
+            if check_only {
+                println!("Run 'argbfy upgrade' to download and install this release.");
+                return Ok(());
+            }
+            if !assume_yes {
+                print!("Download and install v{} now? [y/N]: ", info.latest_version);
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                std::io::stdin()
+                    .read_line(&mut answer)
+                    .map_err(|e| e.to_string())?;
+                let ans = answer.trim().to_ascii_lowercase();
+                if ans != "y" && ans != "yes" {
+                    println!("Upgrade cancelled.");
+                    return Ok(());
+                }
+            }
+            println!("Downloading and installing v{}...", info.latest_version);
+            let report = install_update(&info).map_err(|e| e.to_string())?;
+            println!("Installed ARGBfy v{}:", report.installed_version);
+            for bin in &report.installed_binaries {
+                println!("  - {}", bin.display());
+            }
+            for note in &report.notes {
+                println!("  * {note}");
+            }
+            Ok(())
+        }
     }
 }

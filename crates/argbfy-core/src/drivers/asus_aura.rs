@@ -3,6 +3,15 @@
 //! Strictly filters HID interfaces to usage page 0xFF72 / usage 0x00A1 on
 //! multi-interface controllers like 0b05:19af so the auxiliary interface (I=3)
 //! is never opened and detection never hangs.
+//!
+//! Protocol notes (matching ASUS Aura USB Mainboard Gen1/Gen2):
+//! - Query firmware (0x82), config table (0xB0), and optional channel info (0x31/0xB1).
+//! - Switch Gen2 controllers to Gen1 direct protocol (0xEC 0x52 0x53 0x00 0x01) on init
+//!   and put all effect channels into Direct mode (0xFF).
+//! - Fixed/Mainboard LEDs use direct_channel = 0x04 in 0x40 Direct packets.
+//! - Addressable headers 1..N use direct_channel = 0x00, 0x01, 0x02, ...
+//! - Direct packets chunk at 20 LEDs (0x14), set 0x80 apply bit on the final chunk,
+//!   and set 0x10 overflow bit when LED offset exceeds 255.
 
 use crate::color::Rgb;
 use crate::controller::{
@@ -16,12 +25,23 @@ const AURA_REPORT_ID: u8 = 0xEC;
 const AURA_PACKET_LEN: usize = 65;
 const MAX_LEDS_PER_DIRECT_PACKET: usize = 20;
 
+const CMD_SELECT_CHANNEL_INFO: u8 = 0x31;
+const CMD_REQUEST_CHANNEL_INFO: u8 = 0xB1;
 const CMD_SET_EFFECT: u8 = 0x35;
 const CMD_SET_COLOR: u8 = 0x36;
 const CMD_COMMIT: u8 = 0x3F;
 const CMD_DIRECT: u8 = 0x40;
 const CMD_GET_FIRMWARE: u8 = 0x82;
 const CMD_GET_CONFIG: u8 = 0xB0;
+
+const DIRECT_APPLY_FLAG: u8 = 0x80;
+const DIRECT_8BIT_OVERFLOW_FLAG: u8 = 0x10;
+const FIXED_DIRECT_CHANNEL: u8 = 0x04;
+
+const CHANNEL_TYPE_MASK: u8 = 0xF0;
+const CHANNEL_TYPE_FIXED: u8 = 0x10;
+const CHANNEL_TYPE_ADDRESSABLE: u8 = 0x20;
+const MAX_EFFECT_CHANNELS: u8 = 16;
 
 const SUPPORTED: &[SupportedDevice] = &[
     SupportedDevice {
@@ -116,13 +136,22 @@ impl HidDriverPlugin for AsusAuraDriver {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AuraZoneChannel {
+    effect_channel: u8,
+    direct_channel: u8,
+    effect_led_count: u8,
+}
+
 pub struct AsusAuraController {
     handle: Box<dyn HidDeviceHandle>,
     info: DeviceInfo,
     zones: Vec<Zone>,
+    channels: Vec<AuraZoneChannel>,
+    all_effect_channels: Vec<u8>,
     modes: Vec<Mode>,
     active_mode: usize,
-    has_fixed_zone: bool,
+    channels_in_direct: bool,
 }
 
 impl AsusAuraController {
@@ -144,14 +173,53 @@ impl AsusAuraController {
             3
         };
 
-        let mut zones = Vec::new();
-        let has_fixed_zone = !is_addressable_only;
-        if has_fixed_zone {
-            let fixed_leds = config
+        let fixed_leds = if is_addressable_only {
+            0
+        } else {
+            config
                 .as_ref()
                 .and_then(|t| t.get(0x1B).copied())
-                .map(|v| (v as usize).clamp(1, 16))
-                .unwrap_or(1);
+                .map(|v| (v as usize).min(16))
+                .unwrap_or(1)
+        };
+
+        let channel_info = if is_addressable_only {
+            Vec::new()
+        } else {
+            Self::read_channel_info(handle.as_mut())
+        };
+        let mut fixed_eff_channels = Vec::new();
+        let mut argb_eff_channels: Vec<Option<u8>> = vec![None; argb_count];
+        for &(ch, kind) in &channel_info {
+            let ty = kind & CHANNEL_TYPE_MASK;
+            let idx = (kind & 0x0F) as usize;
+            if ty == CHANNEL_TYPE_FIXED {
+                fixed_eff_channels.push(ch);
+            } else if ty == CHANNEL_TYPE_ADDRESSABLE && idx < argb_count {
+                argb_eff_channels[idx] = Some(ch);
+            }
+        }
+        let use_channel_info = !channel_info.is_empty()
+            && (fixed_leds == 0 || !fixed_eff_channels.is_empty())
+            && argb_eff_channels.iter().all(|c| c.is_some());
+
+        // Fallback: AULA3-AR32 puts ARGB effect channels at 0..argb_count and Fixed at argb_count.
+        let argb_from_zero = firmware.starts_with("AULA3-AR32");
+
+        let mut zones = Vec::new();
+        let mut channels = Vec::new();
+        let mut next_eff_ch: u8 = 0;
+
+        if fixed_leds > 0 {
+            let eff = if use_channel_info {
+                fixed_eff_channels[0]
+            } else if argb_from_zero {
+                argb_count as u8
+            } else {
+                let c = next_eff_ch;
+                next_eff_ch += 1;
+                c
+            };
             zones.push(Zone {
                 name: "Aura Mainboard".to_string(),
                 zone_type: ZoneType::Linear,
@@ -159,16 +227,46 @@ impl AsusAuraController {
                 leds_min: fixed_leds,
                 leds_max: fixed_leds,
             });
+            channels.push(AuraZoneChannel {
+                effect_channel: eff,
+                direct_channel: FIXED_DIRECT_CHANNEL,
+                effect_led_count: fixed_leds as u8,
+            });
         }
 
-        for idx in 1..=argb_count {
+        for (i, eff_opt) in argb_eff_channels.iter().enumerate().take(argb_count) {
+            let eff = if use_channel_info {
+                eff_opt.unwrap_or(next_eff_ch)
+            } else {
+                let c = next_eff_ch;
+                next_eff_ch += 1;
+                c
+            };
             zones.push(Zone {
-                name: format!("Addressable RGB Header {idx}"),
+                name: format!("Addressable RGB Header {}", i + 1),
                 zone_type: ZoneType::Linear,
                 leds_count: 120,
                 leds_min: 0,
                 leds_max: 500,
             });
+            channels.push(AuraZoneChannel {
+                effect_channel: eff,
+                direct_channel: i as u8,
+                effect_led_count: 1,
+            });
+        }
+
+        let all_effect_channels: Vec<u8> = if use_channel_info {
+            channel_info.iter().map(|&(ch, _)| ch).collect()
+        } else {
+            channels.iter().map(|c| c.effect_channel).collect()
+        };
+
+        if !is_addressable_only {
+            Self::send_gen1(handle.as_mut());
+            for &ch in &all_effect_channels {
+                let _ = Self::write_effect_channel(handle.as_mut(), ch, 0xFF);
+            }
         }
 
         let board_name = detect_dmi_board_name().unwrap_or_else(|| {
@@ -198,24 +296,35 @@ impl AsusAuraController {
 
         let modes = vec![
             Mode::direct(0xFF),
-            Mode::hardware_effect("Off", 0x00, false),
-            Mode::hardware_effect("Static", 0x01, true),
-            Mode::hardware_effect("Breathing", 0x02, true),
-            Mode::hardware_effect("Flashing", 0x03, true),
-            Mode::hardware_effect("Spectrum Cycle", 0x04, false),
-            Mode::hardware_effect("Rainbow", 0x05, false),
-            Mode::hardware_effect("Chase Fade", 0x07, true),
-            Mode::hardware_effect("Chase", 0x08, true),
-            Mode::hardware_effect("Gentle Transition", 0x0E, false),
+            Mode::hardware_effect("Off", 0, false),
+            Mode::hardware_effect("Static", 1, true),
+            Mode::hardware_effect("Breathing", 2, true),
+            Mode::hardware_effect("Flashing", 3, true),
+            Mode::hardware_effect("Spectrum Cycle", 4, false),
+            Mode::hardware_effect("Rainbow", 5, false),
+            Mode::hardware_effect("Spectrum Cycle Breathing", 6, false),
+            Mode::hardware_effect("Chase Fade", 7, true),
+            Mode::hardware_effect("Spectrum Cycle Chase Fade", 8, false),
+            Mode::hardware_effect("Chase", 9, true),
+            Mode::hardware_effect("Spectrum Cycle Chase", 10, false),
+            Mode::hardware_effect("Spectrum Cycle Wave", 11, false),
+            Mode::hardware_effect("Chase Rainbow Pulse", 12, false),
+            Mode::hardware_effect("Random Flicker", 13, false),
+            Mode::hardware_effect("Gentle Transition", 16, false),
+            Mode::hardware_effect("Wave Propagation", 17, false),
+            Mode::hardware_effect("Wave Propagation Pause", 18, false),
+            Mode::hardware_effect("Red Pulse", 19, false),
         ];
 
         Ok(Self {
             handle,
             info,
             zones,
+            channels,
+            all_effect_channels,
             modes,
             active_mode: 0,
-            has_fixed_zone,
+            channels_in_direct: !is_addressable_only,
         })
     }
 
@@ -253,7 +362,58 @@ impl AsusAuraController {
         Some(resp[start..n].to_vec())
     }
 
-    fn send_effect_channel(&mut self, channel: u8, mode_val: u8) -> Result<()> {
+    fn read_channel_info(handle: &mut dyn HidDeviceHandle) -> Vec<(u8, u8)> {
+        let mut out = Vec::new();
+        for ch in 0..MAX_EFFECT_CHANNELS {
+            let mut sel = [0u8; AURA_PACKET_LEN];
+            sel[0] = AURA_REPORT_ID;
+            sel[1] = CMD_SELECT_CHANNEL_INFO;
+            sel[2] = ch;
+            if handle.write(&sel).is_err() {
+                break;
+            }
+            let mut req = [0u8; AURA_PACKET_LEN];
+            req[0] = AURA_REPORT_ID;
+            req[1] = CMD_REQUEST_CHANNEL_INFO;
+            if handle.write(&req).is_err() {
+                break;
+            }
+            let mut resp = [0u8; AURA_PACKET_LEN];
+            let n = match handle.read_timeout(&mut resp, 150) {
+                Ok(n) if n >= 4 => n,
+                _ => break,
+            };
+            let off = if resp[0] == AURA_REPORT_ID { 1 } else { 0 };
+            if n < off + 3
+                || resp[off] != CMD_SELECT_CHANNEL_INFO
+                || resp[off + 1] != ch
+                || resp[off + 2] == 0
+            {
+                break;
+            }
+            out.push((ch, resp[off + 2]));
+        }
+        out
+    }
+
+    fn send_gen1(handle: &mut dyn HidDeviceHandle) {
+        let mut pkt = [0u8; AURA_PACKET_LEN];
+        pkt[0] = AURA_REPORT_ID;
+        pkt[1] = 0x52;
+        pkt[2] = 0x53;
+        pkt[3] = 0x00;
+        pkt[4] = 0x01;
+        if handle.write(&pkt).is_ok() {
+            let mut swallow = [0u8; AURA_PACKET_LEN];
+            let _ = handle.read_timeout(&mut swallow, 80);
+        }
+    }
+
+    fn write_effect_channel(
+        handle: &mut dyn HidDeviceHandle,
+        channel: u8,
+        mode_val: u8,
+    ) -> Result<()> {
         let mut pkt = [0u8; AURA_PACKET_LEN];
         pkt[0] = AURA_REPORT_ID;
         pkt[1] = CMD_SET_EFFECT;
@@ -261,23 +421,27 @@ impl AsusAuraController {
         pkt[3] = 0x00;
         pkt[4] = 0x00;
         pkt[5] = mode_val;
-        self.handle.write(&pkt)?;
+        handle.write(&pkt)?;
         Ok(())
     }
 
-    fn send_effect_color(&mut self, channel: u8, color: Rgb) -> Result<()> {
+    fn send_effect_color(&mut self, start_led: u8, led_count: u8, color: Rgb) -> Result<()> {
+        let count = led_count.clamp(1, 16);
+        let mask: u16 = ((1u16 << count) - 1) << (start_led.min(15));
         let mut pkt = [0u8; AURA_PACKET_LEN];
         pkt[0] = AURA_REPORT_ID;
         pkt[1] = CMD_SET_COLOR;
-        let mask: u16 = 1u16 << (channel.min(15));
-        pkt[2] = (mask & 0xFF) as u8;
-        pkt[3] = (mask >> 8) as u8;
+        // ASUS Aura 0x36 mask is big-endian (high byte first)
+        pkt[2] = (mask >> 8) as u8;
+        pkt[3] = (mask & 0xFF) as u8;
         pkt[4] = 0x00;
-        for slot in 0..8 {
-            let base = 5 + slot * 3;
-            pkt[base] = color.r;
-            pkt[base + 1] = color.g;
-            pkt[base + 2] = color.b;
+        for i in 0..count as usize {
+            let base = 5 + (start_led as usize + i) * 3;
+            if base + 2 < AURA_PACKET_LEN {
+                pkt[base] = color.r;
+                pkt[base + 1] = color.g;
+                pkt[base + 2] = color.b;
+            }
         }
         self.handle.write(&pkt)?;
         Ok(())
@@ -292,30 +456,57 @@ impl AsusAuraController {
         Ok(())
     }
 
-    fn send_direct_channel(&mut self, channel: u8, colors: &[Rgb]) -> Result<()> {
+    fn ensure_direct_mode(&mut self) -> Result<()> {
+        if !self.channels_in_direct {
+            for &ch in &self.all_effect_channels {
+                Self::write_effect_channel(self.handle.as_mut(), ch, 0xFF)?;
+            }
+            self.channels_in_direct = true;
+        }
+        Ok(())
+    }
+
+    fn send_direct_packets(&mut self, direct_channel: u8, colors: &[Rgb]) -> Result<()> {
         if colors.is_empty() {
             return Ok(());
         }
-        self.send_effect_channel(channel, 0xFF)?;
+        let mut cmd = direct_channel;
+        let mut leds_configured: usize = 0;
+        let mut leds_offset: u8 = 0;
+        let total = colors.len();
 
-        let mut start = 0usize;
-        while start < colors.len() {
-            let count = (colors.len() - start).min(MAX_LEDS_PER_DIRECT_PACKET);
-            let is_last = start + count >= colors.len();
+        while leds_configured < total {
+            let remaining = total - leds_configured;
+            let chunk = remaining.min(MAX_LEDS_PER_DIRECT_PACKET);
+            let is_last = leds_configured + chunk >= total;
+            if is_last {
+                cmd |= DIRECT_APPLY_FLAG;
+            }
+
             let mut pkt = [0u8; AURA_PACKET_LEN];
             pkt[0] = AURA_REPORT_ID;
             pkt[1] = CMD_DIRECT;
-            pkt[2] = if is_last { channel | 0x80 } else { channel };
-            pkt[3] = (start & 0xFF) as u8;
-            pkt[4] = count as u8;
-            for (i, c) in colors[start..start + count].iter().enumerate() {
+            pkt[2] = cmd;
+            pkt[3] = leds_offset;
+            pkt[4] = chunk as u8;
+            for (i, c) in colors[leds_configured..leds_configured + chunk]
+                .iter()
+                .enumerate()
+            {
                 let off = 5 + i * 3;
                 pkt[off] = c.r;
                 pkt[off + 1] = c.g;
                 pkt[off + 2] = c.b;
             }
             self.handle.write(&pkt)?;
-            start += count;
+
+            leds_configured += chunk;
+            if leds_configured > 255 {
+                cmd |= DIRECT_8BIT_OVERFLOW_FLAG;
+                leds_offset = (leds_configured - 256) as u8;
+            } else {
+                leds_offset = leds_configured as u8;
+            }
         }
         Ok(())
     }
@@ -368,45 +559,33 @@ impl RgbController for AsusAuraController {
         self.active_mode = mode_idx;
 
         if mode.value == 0xFF {
-            let total_channels = self.zones.len();
-            for ch in 0..total_channels {
-                self.send_effect_channel(ch as u8, 0xFF)?;
-            }
-            return Ok(());
+            self.channels_in_direct = false;
+            return self.ensure_direct_mode();
         }
 
-        let total_channels = self.zones.len();
-        for ch in 0..total_channels {
-            self.send_effect_channel(ch as u8, mode.value as u8)?;
+        self.channels_in_direct = false;
+        let mut start_led: u8 = 0;
+        let channels = self.channels.clone();
+        for ch in channels {
+            Self::write_effect_channel(self.handle.as_mut(), ch.effect_channel, mode.value as u8)?;
             if mode.capabilities.mode_specific_color {
                 let c = color.unwrap_or(Rgb::new(0, 102, 255));
-                self.send_effect_color(ch as u8, c)?;
+                self.send_effect_color(start_led, ch.effect_led_count, c)?;
             }
+            start_led = start_led.saturating_add(ch.effect_led_count);
         }
         self.send_commit()?;
         Ok(())
     }
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
-        if zone_idx >= self.zones.len() {
-            return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
-        }
+        let ch = *self
+            .channels
+            .get(zone_idx)
+            .ok_or(ControllerError::InvalidZone(zone_idx, self.zones.len()))?;
         self.active_mode = 0;
-        if self.has_fixed_zone && zone_idx == 0 {
-            let c = colors.first().copied().unwrap_or(Rgb::BLACK);
-            self.send_effect_channel(0x00, 0x01)?;
-            self.send_effect_color(0x00, c)?;
-            self.send_commit()?;
-            let _ = self.send_direct_channel(0x00, colors);
-            Ok(())
-        } else {
-            let argb_ch = if self.has_fixed_zone {
-                (zone_idx - 1) as u8
-            } else {
-                zone_idx as u8
-            };
-            self.send_direct_channel(argb_ch, colors)
-        }
+        self.ensure_direct_mode()?;
+        self.send_direct_packets(ch.direct_channel, colors)
     }
 }
 
@@ -431,8 +610,7 @@ mod tests {
     use super::*;
     use crate::transport::MockHidHandle;
 
-    #[test]
-    fn asus_direct_chunks_20_leds_and_sets_apply_bit() {
+    fn mock_b650m_device() -> (HidDeviceInfo, MockHidHandle) {
         let handle = MockHidHandle::new();
         let mut fw = vec![0u8; 65];
         fw[0] = 0xEC;
@@ -458,23 +636,95 @@ mod tests {
             usage_page: 0xFF72,
             usage: 0x00A1,
         };
+        (dev, handle)
+    }
 
+    #[test]
+    fn asus_solid_color_hits_all_four_zones_with_exact_direct_channels() {
+        let (dev, handle) = mock_b650m_device();
         let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
         assert_eq!(ctrl.zones().len(), 4);
+        assert_eq!(ctrl.total_leds(), 361);
         assert_eq!(ctrl.info().firmware, "AULA3-AR32-0309");
 
-        let leds = vec![Rgb::new(0x11, 0x22, 0x33); 25];
-        ctrl.set_zone_leds(1, &leds).unwrap();
+        let init_writes = handle.recorded_writes();
+        assert!(init_writes
+            .iter()
+            .any(|p| p[1] == 0x52 && p[2] == 0x53 && p[4] == 0x01));
+        let eff_directs: Vec<u8> = init_writes
+            .iter()
+            .filter(|p| p[1] == CMD_SET_EFFECT && p[5] == 0xFF)
+            .map(|p| p[2])
+            .collect();
+        assert_eq!(eff_directs, vec![3, 0, 1, 2]);
 
-        let writes = handle.recorded_writes();
-        assert_eq!(writes.len(), 5);
-        assert_eq!(writes[3][1], CMD_DIRECT);
-        assert_eq!(writes[3][2], 0x00);
-        assert_eq!(writes[3][3], 0);
-        assert_eq!(writes[3][4], 20);
-        assert_eq!(writes[4][1], CMD_DIRECT);
-        assert_eq!(writes[4][2], 0x80);
-        assert_eq!(writes[4][3], 20);
-        assert_eq!(writes[4][4], 5);
+        let before = handle.recorded_writes().len();
+        ctrl.set_all_leds(&vec![Rgb::new(0x00, 0xD4, 0xFF); 361])
+            .unwrap();
+        let after = &handle.recorded_writes()[before..];
+
+        assert_eq!(after.len(), 1 + 6 + 6 + 6);
+        assert_eq!(after[0][1], CMD_DIRECT);
+        assert_eq!(after[0][2], FIXED_DIRECT_CHANNEL | DIRECT_APPLY_FLAG);
+        assert_eq!(after[0][4], 1);
+        assert_eq!(&after[0][5..8], &[0x00, 0xD4, 0xFF]);
+
+        assert_eq!(after[6][2], DIRECT_APPLY_FLAG);
+        assert_eq!(after[12][2], 0x01 | DIRECT_APPLY_FLAG);
+        assert_eq!(after[18][2], 0x02 | DIRECT_APPLY_FLAG);
+    }
+
+    #[test]
+    fn asus_direct_sets_overflow_flag_above_255_leds() {
+        let (dev, handle) = mock_b650m_device();
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        ctrl.resize_zone(1, 300).unwrap();
+        let before = handle.recorded_writes().len();
+        ctrl.set_zone_leds(1, &vec![Rgb::new(10, 20, 30); 300])
+            .unwrap();
+        let pkts = &handle.recorded_writes()[before..];
+        assert_eq!(pkts.len(), 15);
+        assert_eq!(
+            pkts[13][2] & DIRECT_8BIT_OVERFLOW_FLAG,
+            DIRECT_8BIT_OVERFLOW_FLAG
+        );
+        assert_eq!(pkts[13][3], 4);
+        assert_eq!(pkts[14][2], DIRECT_8BIT_OVERFLOW_FLAG | DIRECT_APPLY_FLAG);
+    }
+
+    #[test]
+    fn asus_transitions_cleanly_from_hardware_rainbow_back_to_direct() {
+        let (dev, handle) = mock_b650m_device();
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let rainbow_idx = ctrl.find_mode("Rainbow").unwrap();
+        ctrl.set_mode(rainbow_idx, None, None).unwrap();
+
+        let before = handle.recorded_writes().len();
+        ctrl.set_zone_leds(1, &[Rgb::BLACK; 20]).unwrap();
+        let pkts = &handle.recorded_writes()[before..];
+        assert_eq!(
+            pkts.iter()
+                .filter(|p| p[1] == CMD_SET_EFFECT && p[5] == 0xFF)
+                .count(),
+            4
+        );
+        assert_eq!(pkts.last().unwrap()[1], CMD_DIRECT);
+        assert_eq!(pkts.last().unwrap()[2], 0x80);
+    }
+
+    #[test]
+    fn asus_mode_color_uses_big_endian_mask() {
+        let (dev, handle) = mock_b650m_device();
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let breath_idx = ctrl.find_mode("Breathing").unwrap();
+        let before = handle.recorded_writes().len();
+        ctrl.set_mode(breath_idx, Some(Rgb::new(0x00, 0x66, 0xFF)), None)
+            .unwrap();
+        let pkts = &handle.recorded_writes()[before..];
+        let color_pkts: Vec<&Vec<u8>> = pkts.iter().filter(|p| p[1] == CMD_SET_COLOR).collect();
+        assert_eq!(color_pkts.len(), 4);
+        assert_eq!(color_pkts[0][2], 0x00);
+        assert_eq!(color_pkts[0][3], 0x01);
+        assert_eq!(&color_pkts[0][5..8], &[0x00, 0x66, 0xFF]);
     }
 }

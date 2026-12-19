@@ -218,16 +218,22 @@ impl RgbController for LianLiController {
         if zone_idx >= self.zones.len() {
             return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
         }
-        let mut pkt = [0u8; PACKET_LEN];
-        pkt[0] = REPORT_ID;
-        pkt[1] = 0x30 + zone_idx as u8;
-        for (i, c) in colors.iter().take(20).enumerate() {
-            let off = 2 + i * 3;
-            pkt[off] = c.r; // RBG order
-            pkt[off + 1] = c.b;
-            pkt[off + 2] = c.g;
+        if colors.is_empty() {
+            return Ok(());
         }
-        self.handle.write(&pkt)?;
+        // Lian Li Uni Hub accepts 64-byte packets carrying up to 20 LEDs per packet (up to 64 LEDs total)
+        for chunk in colors.iter().take(64).collect::<Vec<_>>().chunks(20) {
+            let mut pkt = [0u8; PACKET_LEN];
+            pkt[0] = REPORT_ID;
+            pkt[1] = 0x30 + zone_idx as u8;
+            for (i, c) in chunk.iter().enumerate() {
+                let off = 2 + i * 3;
+                pkt[off] = c.r; // RBG order
+                pkt[off + 1] = c.b;
+                pkt[off + 2] = c.g;
+            }
+            self.handle.write(&pkt)?;
+        }
         self.commit_channel(zone_idx as u8, 0x01)?;
         self.active_mode = 0;
         Ok(())
