@@ -7,8 +7,19 @@ on:
   pull_request:
 
 jobs:
-  check-linux:
-    runs-on: ubuntu-latest
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            check_fmt: true
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            check_fmt: false
+    name: CI (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout SHA-256 repository
         run: |
@@ -23,6 +34,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Check formatting
+        if: matrix.check_fmt
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -30,3 +42,38 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --release --workspace
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            run_tests: true
+          - name: windows-aarch64
+            target: aarch64-pc-windows-msvc
+            run_tests: false
+    name: CI (${{ matrix.name }})
+    runs-on: windows-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: pwsh
+        run: |
+          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}"
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - name: Run Clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Run tests
+        if: matrix.run_tests
+        shell: pwsh
+        run: cargo test --workspace --target ${{ matrix.target }}
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --release --workspace --target ${{ matrix.target }}

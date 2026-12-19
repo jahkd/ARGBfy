@@ -99,3 +99,7 @@ argbfy upgrade                            # Interactive confirm-before-upgrade
 - [Adding New Controllers](docs/ADDING_CONTROLLERS.md)
 - [Development & Architecture Guide](docs/DEVELOPMENT.md)
 - [Contributor & AI Agent Conventions](AGENTS.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
