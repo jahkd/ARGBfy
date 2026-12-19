@@ -262,3 +262,180 @@ fn grouped_catalog_covers_every_profile_once() {
         assert!(items.iter().all(|p| p.category == *cat));
     }
 }
+
+#[test]
+fn verified_vid_pid_fixes_and_no_duplicates() {
+    let reg = DriverRegistry::new();
+    let descs = reg.descriptors();
+    assert_eq!(
+        descs.len(),
+        27,
+        "expected 27 built-in drivers across 5 transports"
+    );
+
+    let all: Vec<_> = descs.iter().flat_map(|d| d.devices.iter()).collect();
+    // Cooler Master: 0x0149 (SK622) and unverified 0x0129 removed; 0x1000, 0x0173, 0x01CB present
+    assert!(!all
+        .iter()
+        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x0149));
+    assert!(!all
+        .iter()
+        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x0129));
+    assert!(all
+        .iter()
+        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x1000));
+    assert!(all
+        .iter()
+        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x0173));
+    assert!(all
+        .iter()
+        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x01CB));
+
+    // Corsair: 0x0C22 is Hydro H150i Pro XT; 0x0C23 is LT100
+    let c22 = all
+        .iter()
+        .find(|d| d.vendor_id == 0x1B1C && d.product_id == 0x0C22)
+        .unwrap();
+    assert!(c22.model.contains("H150i Pro XT"));
+    let c23 = all
+        .iter()
+        .find(|d| d.vendor_id == 0x1B1C && d.product_id == 0x0C23)
+        .unwrap();
+    assert!(c23.model.contains("LT100"));
+
+    // MSI: 0x7B93 is under 0x1462, not 0x0DB0
+    assert!(!all
+        .iter()
+        .any(|d| d.vendor_id == 0x0DB0 && d.product_id == 0x7B93));
+    assert!(all
+        .iter()
+        .any(|d| d.vendor_id == 0x1462 && d.product_id == 0x7B93));
+
+    // Lian Li 0xA105 and NZXT 0x200B names
+    let ll = all
+        .iter()
+        .find(|d| d.vendor_id == 0x0CF2 && d.product_id == 0xA105)
+        .unwrap();
+    assert!(ll.model.contains("SL V2 v0.5"));
+    let nz = all
+        .iter()
+        .find(|d| d.vendor_id == 0x1E71 && d.product_id == 0x200B)
+        .unwrap();
+    assert!(nz.model.contains("Hue 2 Motherboard"));
+}
+
+#[test]
+fn luminosity_scaling_across_all_new_transports() {
+    use argbfy_core::config::{
+        ArtNetEndpoint, DdpEndpoint, E131Endpoint, GoveeEndpoint, SerialStripConfig,
+        SerialStripProtocol, WizEndpoint,
+    };
+    use argbfy_core::drivers::artnet::ArtNetController;
+    use argbfy_core::drivers::ddp::DdpController;
+    use argbfy_core::drivers::e131::E131Controller;
+    use argbfy_core::drivers::ene_smbus::EneSmbusController;
+    use argbfy_core::drivers::govee::GoveeController;
+    use argbfy_core::drivers::nollie::NollieController;
+    use argbfy_core::drivers::serial_strip::SerialStripController;
+    use argbfy_core::drivers::wiz::WizController;
+    use argbfy_core::transport::{
+        MockSerialHandle, MockSerialTransport, MockSmbusBus, MockUdpTransport, SmbusBusInfo,
+    };
+    use std::sync::Arc;
+
+    let udp = Arc::new(MockUdpTransport::new());
+    let mut controllers: Vec<Box<dyn RgbController>> = vec![
+        Box::new(E131Controller::with_transport(
+            E131Endpoint {
+                host: "127.0.0.1".into(),
+                port: 5568,
+                universe: 1,
+                start_channel: 1,
+                led_count: 10,
+                name: "E131".into(),
+            },
+            udp.clone(),
+        )),
+        Box::new(DdpController::with_transport(
+            DdpEndpoint {
+                host: "127.0.0.1".into(),
+                port: 4048,
+                led_count: 10,
+                name: "DDP".into(),
+            },
+            udp.clone(),
+        )),
+        Box::new(ArtNetController::with_transport(
+            ArtNetEndpoint {
+                host: "127.0.0.1".into(),
+                port: 6454,
+                universe: 0,
+                led_count: 10,
+                name: "ArtNet".into(),
+            },
+            udp.clone(),
+        )),
+        Box::new(GoveeController::with_transport(
+            GoveeEndpoint {
+                host: "127.0.0.1".into(),
+                port: 4003,
+                name: "Govee".into(),
+            },
+            udp.clone(),
+        )),
+        Box::new(WizController::with_transport(
+            WizEndpoint {
+                host: "127.0.0.1".into(),
+                port: 38899,
+                name: "WiZ".into(),
+            },
+            udp.clone(),
+        )),
+        Box::new(NollieController::new(
+            &dev_info(0x3061, 0x4716, 0, 0, 0),
+            Box::new(MockHidHandle::new()),
+        )),
+    ];
+
+    let mut serial = MockSerialTransport::new();
+    serial.add_port("/dev/ttyUSB0", MockSerialHandle::new());
+    controllers.push(Box::new(
+        SerialStripController::open(
+            &SerialStripConfig {
+                port: "/dev/ttyUSB0".into(),
+                protocol: SerialStripProtocol::Adalight,
+                baud_rate: 115_200,
+                led_count: 10,
+                name: "Ada".into(),
+            },
+            &serial,
+        )
+        .unwrap(),
+    ));
+
+    let bus = MockSmbusBus::new(SmbusBusInfo {
+        bus_id: 0,
+        name: "SMBus PIIX4".into(),
+        pci_vendor: 0x1022,
+        pci_device: 0x790B,
+        pci_subvendor: 0,
+        pci_subdevice: 0,
+    });
+    bus.set_present(0x70);
+    controllers.push(Box::new(EneSmbusController::new(
+        Box::new(bus),
+        0x70,
+        "AUDA0-E6K5".into(),
+        false,
+    )));
+
+    let base = Rgb::new(200, 100, 50);
+    for ctrl in &mut controllers {
+        for pct in [0u8, 10, 50, 100] {
+            let scaled = base.scale_luminosity(pct, LuminosityCurve::Perceptual);
+            ctrl.set_mode(0, Some(base), Some(pct)).unwrap();
+            let count = ctrl.zones()[0].leds_count;
+            ctrl.set_zone_leds(0, &vec![scaled; count]).unwrap();
+        }
+    }
+}

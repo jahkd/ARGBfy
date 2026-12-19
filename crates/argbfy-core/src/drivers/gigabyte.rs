@@ -21,9 +21,27 @@ const SUPPORTED: &[SupportedDevice] = &[
     },
     SupportedDevice {
         vendor: "Gigabyte",
+        model: "RGB Fusion 2.0 (IT8950)",
+        vendor_id: GIGABYTE_VID,
+        product_id: 0x8950,
+    },
+    SupportedDevice {
+        vendor: "Gigabyte",
         model: "RGB Fusion 2.0 (IT5702)",
         vendor_id: GIGABYTE_VID,
         product_id: 0x5702,
+    },
+    SupportedDevice {
+        vendor: "Gigabyte",
+        model: "RGB Fusion 2.0 (IT5711)",
+        vendor_id: GIGABYTE_VID,
+        product_id: 0x5711,
+    },
+    SupportedDevice {
+        vendor: "Gigabyte",
+        model: "RGB Fusion 2.0 (0x0414:0xA100)",
+        vendor_id: 0x0414,
+        product_id: 0xA100,
     },
 ];
 
@@ -40,7 +58,9 @@ impl HidDriverPlugin for GigabyteFusionDriver {
     }
 
     fn matches(&self, dev: &HidDeviceInfo) -> bool {
-        dev.vendor_id == GIGABYTE_VID && SUPPORTED.iter().any(|d| d.product_id == dev.product_id)
+        SUPPORTED
+            .iter()
+            .any(|d| d.vendor_id == dev.vendor_id && d.product_id == dev.product_id)
     }
 
     fn open(

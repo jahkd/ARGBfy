@@ -1,10 +1,17 @@
-//! HID transport abstraction: real hidapi implementation and an in-memory mock
-//! for deterministic protocol and driver unit tests.
+//! Multi-transport abstractions (HID, HTTP, UDP, Serial, SMBus/I2C) and
+//! deterministic in-memory mocks for protocol and driver unit tests.
 
 use crate::controller::{ControllerError, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
+use std::io::Write;
+use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ============================================================================
+// HID Transport
+// ============================================================================
 
 /// Metadata describing an enumerated HID interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +41,7 @@ pub trait HidTransport: Send + Sync {
     fn open_path(&self, path: &str) -> Result<Box<dyn HidDeviceHandle>>;
 }
 
-/// Production hidapi transport using Linux hidraw.
+/// Production hidapi transport using Linux hidraw or Windows HID.
 pub struct HidApiTransport {
     api: Mutex<hidapi::HidApi>,
 }
@@ -117,19 +124,19 @@ impl HidTransport for HidApiTransport {
     }
 }
 
-/// Recorded packets and queued responses for a mock HID device.
+/// Shared state for a mock HID handle so unit tests can assert exact packet bytes.
 #[derive(Debug, Default)]
-pub struct MockDeviceState {
+pub struct MockHidState {
     pub writes: Vec<Vec<u8>>,
     pub feature_writes: Vec<Vec<u8>>,
     pub read_queue: VecDeque<Vec<u8>>,
     pub feature_read_queue: VecDeque<Vec<u8>>,
 }
 
-/// In-memory HID handle for deterministic unit tests.
-#[derive(Clone, Default)]
+/// Cloneable in-memory HID device handle for deterministic tests.
+#[derive(Debug, Clone, Default)]
 pub struct MockHidHandle {
-    pub state: Arc<Mutex<MockDeviceState>>,
+    pub state: Arc<Mutex<MockHidState>>,
 }
 
 impl MockHidHandle {
@@ -165,7 +172,8 @@ impl HidDeviceHandle for MockHidHandle {
     }
 
     fn read_timeout(&mut self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize> {
-        if let Some(pkt) = self.state.lock().unwrap().read_queue.pop_front() {
+        let mut st = self.state.lock().unwrap();
+        if let Some(pkt) = st.read_queue.pop_front() {
             let n = pkt.len().min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok(n)
@@ -184,7 +192,8 @@ impl HidDeviceHandle for MockHidHandle {
     }
 
     fn get_feature_report(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if let Some(pkt) = self.state.lock().unwrap().feature_read_queue.pop_front() {
+        let mut st = self.state.lock().unwrap();
+        if let Some(pkt) = st.feature_read_queue.pop_front() {
             let n = pkt.len().min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok(n)
@@ -194,7 +203,7 @@ impl HidDeviceHandle for MockHidHandle {
     }
 }
 
-/// In-memory HidTransport for multi-driver detection tests.
+/// In-memory mock HID transport holding pre-registered virtual devices.
 #[derive(Default)]
 pub struct MockHidTransport {
     devices: Vec<HidDeviceInfo>,
@@ -223,5 +232,860 @@ impl HidTransport for MockHidTransport {
             .cloned()
             .map(|h| Box::new(h) as Box<dyn HidDeviceHandle>)
             .ok_or_else(|| ControllerError::Hid(format!("mock device not found: {path}")))
+    }
+}
+
+// ============================================================================
+// HTTP Transport (WLED, Twinkly)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub trait HttpTransport: Send + Sync {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse>;
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse>;
+}
+
+/// Production HTTP transport backed by ureq.
+pub struct UreqHttpTransport {
+    agent: ureq::Agent,
+}
+
+impl Default for UreqHttpTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UreqHttpTransport {
+    pub fn new() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build();
+        Self { agent }
+    }
+}
+
+impl HttpTransport for UreqHttpTransport {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+        let mut req = self.agent.get(url);
+        for &(k, v) in headers {
+            req = req.set(k, v);
+        }
+        let resp = req
+            .call()
+            .map_err(|e| ControllerError::Network(format!("GET {url}: {e}")))?;
+        let status = resp.status();
+        let body = resp
+            .into_string()
+            .map_err(|e| ControllerError::Network(format!("GET {url} body: {e}")))?;
+        Ok(HttpResponse { status, body })
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse> {
+        let mut req = self.agent.post(url);
+        for &(k, v) in headers {
+            req = req.set(k, v);
+        }
+        let resp = req
+            .send_json(body.clone())
+            .map_err(|e| ControllerError::Network(format!("POST {url}: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .into_string()
+            .map_err(|e| ControllerError::Network(format!("POST {url} body: {e}")))?;
+        Ok(HttpResponse { status, body: text })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedHttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default)]
+pub struct MockHttpState {
+    pub requests: Vec<RecordedHttpRequest>,
+    pub responses: VecDeque<HttpResponse>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MockHttpTransport {
+    pub state: Arc<Mutex<MockHttpState>>,
+}
+
+impl MockHttpTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_response(&self, status: u16, body: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .responses
+            .push_back(HttpResponse {
+                status,
+                body: body.into(),
+            });
+    }
+
+    pub fn recorded_requests(&self) -> Vec<RecordedHttpRequest> {
+        self.state.lock().unwrap().requests.clone()
+    }
+}
+
+impl HttpTransport for MockHttpTransport {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+        let mut st = self.state.lock().unwrap();
+        st.requests.push(RecordedHttpRequest {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body: None,
+        });
+        st.responses
+            .pop_front()
+            .ok_or_else(|| ControllerError::Network(format!("no mock HTTP response for GET {url}")))
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse> {
+        let mut st = self.state.lock().unwrap();
+        st.requests.push(RecordedHttpRequest {
+            method: "POST".to_string(),
+            url: url.to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body: Some(body.clone()),
+        });
+        Ok(st.responses.pop_front().unwrap_or(HttpResponse {
+            status: 200,
+            body: "{}".to_string(),
+        }))
+    }
+}
+
+// ============================================================================
+// UDP Transport (E1.31, DDP, Art-Net, Govee LAN, WiZ, Twinkly Realtime)
+// ============================================================================
+
+pub trait UdpTransport: Send + Sync {
+    fn send_to(&self, addr: &str, payload: &[u8]) -> Result<usize>;
+    fn send_and_recv(&self, addr: &str, payload: &[u8], timeout_ms: u64) -> Result<Vec<u8>>;
+}
+
+/// Production UDP transport backed by std::net::UdpSocket.
+#[derive(Default)]
+pub struct StdUdpTransport;
+
+impl StdUdpTransport {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl UdpTransport for StdUdpTransport {
+    fn send_to(&self, addr: &str, payload: &[u8]) -> Result<usize> {
+        let sock = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| ControllerError::Network(format!("UDP bind failed: {e}")))?;
+        sock.send_to(payload, addr)
+            .map_err(|e| ControllerError::Network(format!("UDP send to {addr}: {e}")))
+    }
+
+    fn send_and_recv(&self, addr: &str, payload: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
+        let sock = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| ControllerError::Network(format!("UDP bind failed: {e}")))?;
+        sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
+            .map_err(|e| ControllerError::Network(format!("UDP timeout: {e}")))?;
+        sock.send_to(payload, addr)
+            .map_err(|e| ControllerError::Network(format!("UDP send to {addr}: {e}")))?;
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = sock
+            .recv_from(&mut buf)
+            .map_err(|e| ControllerError::Network(format!("UDP recv from {addr}: {e}")))?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MockUdpState {
+    pub sent: Vec<(String, Vec<u8>)>,
+    pub recv_queue: VecDeque<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MockUdpTransport {
+    pub state: Arc<Mutex<MockUdpState>>,
+}
+
+impl MockUdpTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_recv(&self, payload: Vec<u8>) {
+        self.state.lock().unwrap().recv_queue.push_back(payload);
+    }
+
+    pub fn recorded_packets(&self) -> Vec<(String, Vec<u8>)> {
+        self.state.lock().unwrap().sent.clone()
+    }
+}
+
+impl UdpTransport for MockUdpTransport {
+    fn send_to(&self, addr: &str, payload: &[u8]) -> Result<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .sent
+            .push((addr.to_string(), payload.to_vec()));
+        Ok(payload.len())
+    }
+
+    fn send_and_recv(&self, addr: &str, payload: &[u8], _timeout_ms: u64) -> Result<Vec<u8>> {
+        let mut st = self.state.lock().unwrap();
+        st.sent.push((addr.to_string(), payload.to_vec()));
+        st.recv_queue
+            .pop_front()
+            .ok_or_else(|| ControllerError::Network(format!("no mock UDP reply from {addr}")))
+    }
+}
+
+// ============================================================================
+// Serial Transport (Adalight, TPM2)
+// ============================================================================
+
+pub trait SerialPortHandle: Send {
+    fn write_all(&mut self, data: &[u8]) -> Result<()>;
+}
+
+pub trait SerialTransport: Send + Sync {
+    fn open(&self, port: &str, baud_rate: u32) -> Result<Box<dyn SerialPortHandle>>;
+}
+
+/// Production OS serial transport (pure Rust termios on Linux, file handle on Windows).
+#[derive(Default)]
+pub struct OsSerialTransport;
+
+impl OsSerialTransport {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+struct FileSerialHandle {
+    file: std::fs::File,
+}
+
+impl SerialPortHandle for FileSerialHandle {
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.file
+            .write_all(data)
+            .map_err(|e| ControllerError::Serial(format!("serial write: {e}")))?;
+        self.file
+            .flush()
+            .map_err(|e| ControllerError::Serial(format!("serial flush: {e}")))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_serial(file: &std::fs::File, baud_rate: u32) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let speed = match baud_rate {
+        9_600 => libc::B9600,
+        19_200 => libc::B19200,
+        38_400 => libc::B38400,
+        57_600 => libc::B57600,
+        115_200 => libc::B115200,
+        230_400 => libc::B230400,
+        460_800 => libc::B460800,
+        500_000 => libc::B500000,
+        921_600 => libc::B921600,
+        1_000_000 => libc::B1000000,
+        _ => libc::B115200,
+    };
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut tio) } != 0 {
+        return Err(ControllerError::Serial(format!(
+            "tcgetattr failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    unsafe {
+        libc::cfmakeraw(&mut tio);
+        libc::cfsetispeed(&mut tio, speed);
+        libc::cfsetospeed(&mut tio, speed);
+    }
+    tio.c_cflag |= libc::CREAD | libc::CLOCAL;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &tio) } != 0 {
+        return Err(ControllerError::Serial(format!(
+            "tcsetattr failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+impl SerialTransport for OsSerialTransport {
+    fn open(&self, port: &str, baud_rate: u32) -> Result<Box<dyn SerialPortHandle>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(port)
+            .map_err(|e| ControllerError::Serial(format!("open '{port}': {e}")))?;
+        #[cfg(target_os = "linux")]
+        configure_linux_serial(&file, baud_rate)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = baud_rate;
+        Ok(Box::new(FileSerialHandle { file }))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MockSerialHandle {
+    pub writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl MockSerialHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn recorded_writes(&self) -> Vec<Vec<u8>> {
+        self.writes.lock().unwrap().clone()
+    }
+}
+
+impl SerialPortHandle for MockSerialHandle {
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.writes.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct MockSerialTransport {
+    ports: HashMap<String, MockSerialHandle>,
+}
+
+impl MockSerialTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_port(&mut self, port: impl Into<String>, handle: MockSerialHandle) {
+        self.ports.insert(port.into(), handle);
+    }
+}
+
+impl SerialTransport for MockSerialTransport {
+    fn open(&self, port: &str, _baud_rate: u32) -> Result<Box<dyn SerialPortHandle>> {
+        self.ports
+            .get(port)
+            .cloned()
+            .map(|h| Box::new(h) as Box<dyn SerialPortHandle>)
+            .ok_or_else(|| ControllerError::Serial(format!("mock serial port not found: {port}")))
+    }
+}
+
+// ============================================================================
+// SMBus / I2C Transport (DRAM, Motherboards, GPUs)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmbusBusInfo {
+    pub bus_id: u32,
+    pub name: String,
+    pub pci_vendor: u16,
+    pub pci_device: u16,
+    pub pci_subvendor: u16,
+    pub pci_subdevice: u16,
+}
+
+pub trait SmbusBus: Send {
+    fn info(&self) -> &SmbusBusInfo;
+    fn read_byte_data(&mut self, addr: u8, reg: u8) -> Result<u8>;
+    fn read_word_data(&mut self, addr: u8, reg: u8) -> Result<u16>;
+    fn write_byte_data(&mut self, addr: u8, reg: u8, val: u8) -> Result<()>;
+    fn write_word_data(&mut self, addr: u8, reg: u8, val: u16) -> Result<()>;
+    fn write_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()>;
+    fn write_i2c_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()>;
+    fn write_quick(&mut self, addr: u8, read_write: u8) -> Result<()>;
+}
+
+pub trait SmbusTransport: Send + Sync {
+    fn enumerate_buses(&self) -> Result<Vec<SmbusBusInfo>>;
+    fn open_bus(&self, bus_id: u32) -> Result<Box<dyn SmbusBus>>;
+}
+
+/// Production Linux /dev/i2c-* SMBus transport using pure-Rust ioctl.
+/// Returns no buses on non-Linux platforms.
+#[derive(Default)]
+pub struct LinuxI2cSmbusTransport;
+
+impl LinuxI2cSmbusTransport {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_i2c {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    const I2C_SLAVE: libc::Ioctl = 0x0703;
+    const I2C_SMBUS: libc::Ioctl = 0x0720;
+
+    const I2C_SMBUS_READ: u8 = 1;
+    const I2C_SMBUS_WRITE: u8 = 0;
+
+    const I2C_SMBUS_QUICK: u32 = 0;
+    const I2C_SMBUS_BYTE_DATA: u32 = 2;
+    const I2C_SMBUS_WORD_DATA: u32 = 3;
+    const I2C_SMBUS_BLOCK_DATA: u32 = 5;
+    const I2C_SMBUS_I2C_BLOCK_DATA: u32 = 8;
+
+    #[repr(C)]
+    union I2cSmbusData {
+        byte: u8,
+        word: u16,
+        block: [u8; 34],
+    }
+
+    #[repr(C)]
+    struct I2cSmbusIoctlData {
+        read_write: u8,
+        command: u8,
+        size: u32,
+        data: *mut I2cSmbusData,
+    }
+
+    fn read_hex_u16(path: &Path) -> u16 {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    }
+
+    pub fn enumerate() -> Result<Vec<SmbusBusInfo>> {
+        let mut buses = Vec::new();
+        let entries = match std::fs::read_dir("/sys/bus/i2c/devices") {
+            Ok(e) => e,
+            Err(_) => return Ok(buses),
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            let Some(id_str) = s.strip_prefix("i2c-") else {
+                continue;
+            };
+            let Ok(bus_id) = id_str.parse::<u32>() else {
+                continue;
+            };
+            let dir = entry.path();
+            let name = std::fs::read_to_string(dir.join("name"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let dev_dir = dir.join("device");
+            let pci_vendor = read_hex_u16(&dev_dir.join("vendor"));
+            let pci_device = read_hex_u16(&dev_dir.join("device"));
+            let pci_subvendor = read_hex_u16(&dev_dir.join("subsystem_vendor"));
+            let pci_subdevice = read_hex_u16(&dev_dir.join("subsystem_device"));
+            buses.push(SmbusBusInfo {
+                bus_id,
+                name,
+                pci_vendor,
+                pci_device,
+                pci_subvendor,
+                pci_subdevice,
+            });
+        }
+        buses.sort_by_key(|b| b.bus_id);
+        Ok(buses)
+    }
+
+    pub struct LinuxI2cBus {
+        info: SmbusBusInfo,
+        file: std::fs::File,
+    }
+
+    impl LinuxI2cBus {
+        pub fn open(info: SmbusBusInfo) -> Result<Self> {
+            let path = format!("/dev/i2c-{}", info.bus_id);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| ControllerError::Smbus(format!("open '{path}': {e}")))?;
+            Ok(Self { info, file })
+        }
+
+        fn set_slave(&self, addr: u8) -> Result<()> {
+            let rc =
+                unsafe { libc::ioctl(self.file.as_raw_fd(), I2C_SLAVE, addr as libc::c_ulong) };
+            if rc < 0 {
+                return Err(ControllerError::Smbus(format!(
+                    "I2C_SLAVE 0x{addr:02x}: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(())
+        }
+
+        fn smbus_ioctl(
+            &self,
+            addr: u8,
+            read_write: u8,
+            command: u8,
+            size: u32,
+            data: *mut I2cSmbusData,
+        ) -> Result<()> {
+            self.set_slave(addr)?;
+            let mut args = I2cSmbusIoctlData {
+                read_write,
+                command,
+                size,
+                data,
+            };
+            let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), I2C_SMBUS, &mut args) };
+            if rc < 0 {
+                return Err(ControllerError::Smbus(format!(
+                    "I2C_SMBUS addr=0x{addr:02x} cmd=0x{command:02x}: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl SmbusBus for LinuxI2cBus {
+        fn info(&self) -> &SmbusBusInfo {
+            &self.info
+        }
+
+        fn read_byte_data(&mut self, addr: u8, reg: u8) -> Result<u8> {
+            let mut data = I2cSmbusData { byte: 0 };
+            self.smbus_ioctl(addr, I2C_SMBUS_READ, reg, I2C_SMBUS_BYTE_DATA, &mut data)?;
+            Ok(unsafe { data.byte })
+        }
+
+        fn read_word_data(&mut self, addr: u8, reg: u8) -> Result<u16> {
+            let mut data = I2cSmbusData { word: 0 };
+            self.smbus_ioctl(addr, I2C_SMBUS_READ, reg, I2C_SMBUS_WORD_DATA, &mut data)?;
+            Ok(unsafe { data.word })
+        }
+
+        fn write_byte_data(&mut self, addr: u8, reg: u8, val: u8) -> Result<()> {
+            let mut data = I2cSmbusData { byte: val };
+            self.smbus_ioctl(addr, I2C_SMBUS_WRITE, reg, I2C_SMBUS_BYTE_DATA, &mut data)
+        }
+
+        fn write_word_data(&mut self, addr: u8, reg: u8, val: u16) -> Result<()> {
+            let mut data = I2cSmbusData { word: val };
+            self.smbus_ioctl(addr, I2C_SMBUS_WRITE, reg, I2C_SMBUS_WORD_DATA, &mut data)
+        }
+
+        fn write_block_data(&mut self, addr: u8, reg: u8, bytes: &[u8]) -> Result<()> {
+            let len = bytes.len().min(32);
+            let mut block = [0u8; 34];
+            block[0] = len as u8;
+            block[1..1 + len].copy_from_slice(&bytes[..len]);
+            let mut data = I2cSmbusData { block };
+            self.smbus_ioctl(addr, I2C_SMBUS_WRITE, reg, I2C_SMBUS_BLOCK_DATA, &mut data)
+        }
+
+        fn write_i2c_block_data(&mut self, addr: u8, reg: u8, bytes: &[u8]) -> Result<()> {
+            let len = bytes.len().min(32);
+            let mut block = [0u8; 34];
+            block[0] = len as u8;
+            block[1..1 + len].copy_from_slice(&bytes[..len]);
+            let mut data = I2cSmbusData { block };
+            self.smbus_ioctl(
+                addr,
+                I2C_SMBUS_WRITE,
+                reg,
+                I2C_SMBUS_I2C_BLOCK_DATA,
+                &mut data,
+            )
+        }
+
+        fn write_quick(&mut self, addr: u8, read_write: u8) -> Result<()> {
+            self.smbus_ioctl(addr, read_write, 0, I2C_SMBUS_QUICK, std::ptr::null_mut())
+        }
+    }
+}
+
+impl SmbusTransport for LinuxI2cSmbusTransport {
+    fn enumerate_buses(&self) -> Result<Vec<SmbusBusInfo>> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_i2c::enumerate()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    fn open_bus(&self, bus_id: u32) -> Result<Box<dyn SmbusBus>> {
+        #[cfg(target_os = "linux")]
+        {
+            let buses = linux_i2c::enumerate()?;
+            let info = buses
+                .into_iter()
+                .find(|b| b.bus_id == bus_id)
+                .ok_or_else(|| ControllerError::Smbus(format!("i2c bus {bus_id} not found")))?;
+            Ok(Box::new(linux_i2c::LinuxI2cBus::open(info)?))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(ControllerError::Smbus(format!(
+                "Linux /dev/i2c-{bus_id} unavailable on this platform"
+            )))
+        }
+    }
+}
+
+/// Recorded SMBus transaction for deterministic unit testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmbusOp {
+    ReadByte { addr: u8, reg: u8 },
+    ReadWord { addr: u8, reg: u8 },
+    WriteByte { addr: u8, reg: u8, val: u8 },
+    WriteWord { addr: u8, reg: u8, val: u16 },
+    WriteBlock { addr: u8, reg: u8, data: Vec<u8> },
+    WriteI2cBlock { addr: u8, reg: u8, data: Vec<u8> },
+    WriteQuick { addr: u8, read_write: u8 },
+}
+
+#[derive(Debug, Default)]
+pub struct MockSmbusState {
+    pub ops: Vec<SmbusOp>,
+    pub present_addrs: HashMap<u8, bool>,
+    pub bytes: HashMap<(u8, u8), u8>,
+    pub words: HashMap<(u8, u8), u16>,
+    /// ENE/Crucial 16-bit paged register map: (addr, reg16) -> byte
+    pub paged_bytes: HashMap<(u8, u16), u8>,
+    pub active_page: HashMap<u8, u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockSmbusBus {
+    info: SmbusBusInfo,
+    pub state: Arc<Mutex<MockSmbusState>>,
+}
+
+impl MockSmbusBus {
+    pub fn new(info: SmbusBusInfo) -> Self {
+        Self {
+            info,
+            state: Arc::new(Mutex::new(MockSmbusState::default())),
+        }
+    }
+
+    pub fn set_present(&self, addr: u8) {
+        self.state.lock().unwrap().present_addrs.insert(addr, true);
+    }
+
+    pub fn set_byte(&self, addr: u8, reg: u8, val: u8) {
+        let mut st = self.state.lock().unwrap();
+        st.present_addrs.insert(addr, true);
+        st.bytes.insert((addr, reg), val);
+    }
+
+    pub fn set_word(&self, addr: u8, reg: u8, val: u16) {
+        let mut st = self.state.lock().unwrap();
+        st.present_addrs.insert(addr, true);
+        st.words.insert((addr, reg), val);
+    }
+
+    pub fn set_paged_bytes(&self, addr: u8, start_reg: u16, data: &[u8]) {
+        let mut st = self.state.lock().unwrap();
+        st.present_addrs.insert(addr, true);
+        for (i, &b) in data.iter().enumerate() {
+            st.paged_bytes.insert((addr, start_reg + i as u16), b);
+        }
+    }
+
+    pub fn recorded_ops(&self) -> Vec<SmbusOp> {
+        self.state.lock().unwrap().ops.clone()
+    }
+}
+
+impl SmbusBus for MockSmbusBus {
+    fn info(&self) -> &SmbusBusInfo {
+        &self.info
+    }
+
+    fn read_byte_data(&mut self, addr: u8, reg: u8) -> Result<u8> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::ReadByte { addr, reg });
+        if !st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            return Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")));
+        }
+        if reg == 0x81 {
+            if let Some(&reg16) = st.active_page.get(&addr) {
+                if let Some(&val) = st.paged_bytes.get(&(addr, reg16)) {
+                    return Ok(val);
+                }
+            }
+        }
+        st.bytes
+            .get(&(addr, reg))
+            .copied()
+            .ok_or_else(|| ControllerError::Smbus(format!("no byte at 0x{addr:02x}:0x{reg:02x}")))
+    }
+
+    fn read_word_data(&mut self, addr: u8, reg: u8) -> Result<u16> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::ReadWord { addr, reg });
+        if !st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            return Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")));
+        }
+        if let Some(&w) = st.words.get(&(addr, reg)) {
+            return Ok(w);
+        }
+        if let Some(&b) = st.bytes.get(&(addr, reg)) {
+            return Ok((b as u16) << 8);
+        }
+        Err(ControllerError::Smbus(format!(
+            "no word at 0x{addr:02x}:0x{reg:02x}"
+        )))
+    }
+
+    fn write_byte_data(&mut self, addr: u8, reg: u8, val: u8) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::WriteByte { addr, reg, val });
+        if !st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            return Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")));
+        }
+        if reg == 0x01 {
+            if let Some(&reg16) = st.active_page.get(&addr) {
+                st.paged_bytes.insert((addr, reg16), val);
+            }
+        }
+        st.bytes.insert((addr, reg), val);
+        Ok(())
+    }
+
+    fn write_word_data(&mut self, addr: u8, reg: u8, val: u16) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::WriteWord { addr, reg, val });
+        if !st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            return Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")));
+        }
+        if reg == 0x00 {
+            st.active_page.insert(addr, val.swap_bytes());
+        }
+        st.words.insert((addr, reg), val);
+        Ok(())
+    }
+
+    fn write_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::WriteBlock {
+            addr,
+            reg,
+            data: data.to_vec(),
+        });
+        if !st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            return Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")));
+        }
+        if reg == 0x03 {
+            if let Some(&reg16) = st.active_page.get(&addr) {
+                for (i, &b) in data.iter().enumerate() {
+                    st.paged_bytes.insert((addr, reg16 + i as u16), b);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_i2c_block_data(&mut self, addr: u8, reg: u8, data: &[u8]) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::WriteI2cBlock {
+            addr,
+            reg,
+            data: data.to_vec(),
+        });
+        if !st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            return Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")));
+        }
+        Ok(())
+    }
+
+    fn write_quick(&mut self, addr: u8, read_write: u8) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(SmbusOp::WriteQuick { addr, read_write });
+        if st.present_addrs.get(&addr).copied().unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(ControllerError::Smbus(format!("no device at 0x{addr:02x}")))
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MockSmbusTransport {
+    buses: Vec<SmbusBusInfo>,
+    handles: HashMap<u32, MockSmbusBus>,
+}
+
+impl MockSmbusTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_bus(&mut self, bus: MockSmbusBus) {
+        let info = bus.info().clone();
+        self.handles.insert(info.bus_id, bus);
+        self.buses.push(info);
+    }
+}
+
+impl SmbusTransport for MockSmbusTransport {
+    fn enumerate_buses(&self) -> Result<Vec<SmbusBusInfo>> {
+        Ok(self.buses.clone())
+    }
+
+    fn open_bus(&self, bus_id: u32) -> Result<Box<dyn SmbusBus>> {
+        self.handles
+            .get(&bus_id)
+            .cloned()
+            .map(|b| Box::new(b) as Box<dyn SmbusBus>)
+            .ok_or_else(|| ControllerError::Smbus(format!("mock i2c bus {bus_id} not found")))
     }
 }

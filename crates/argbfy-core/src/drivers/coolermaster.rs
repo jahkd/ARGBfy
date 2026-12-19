@@ -13,21 +13,57 @@ const PACKET_LEN: usize = 65;
 const SUPPORTED: &[SupportedDevice] = &[
     SupportedDevice {
         vendor: "Cooler Master",
-        model: "ARGB Gen2 A1 Controller",
+        model: "RGB Controller",
         vendor_id: COOLERMASTER_VID,
-        product_id: 0x0129,
+        product_id: 0x004F,
     },
     SupportedDevice {
         vendor: "Cooler Master",
-        model: "ARGB Small Controller",
-        vendor_id: COOLERMASTER_VID,
-        product_id: 0x0149,
-    },
-    SupportedDevice {
-        vendor: "Cooler Master",
-        model: "ARGB Gen2 Mini Controller",
+        model: "ARGB Gen 2 A1 Controller",
         vendor_id: COOLERMASTER_VID,
         product_id: 0x0173,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "GD160 ARGB Gaming Desk",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x01A9,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "GM27-FQS ARGB Monitor",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x01BB,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "GM34-CWQ ARGB Monitor",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x01BF,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "ARGB Gen 2 A1 V2 Controller",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x01C9,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "ARGB Gen 2 A1 Mini Controller",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x01CB,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "Small ARGB Controller",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x1000,
+    },
+    SupportedDevice {
+        vendor: "Cooler Master",
+        model: "ARGB Controller",
+        vendor_id: COOLERMASTER_VID,
+        product_id: 0x1011,
     },
 ];
 

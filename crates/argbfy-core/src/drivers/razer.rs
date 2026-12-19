@@ -15,12 +15,104 @@ pub const RAZER_CHROMA_ARGB_PID: u16 = 0x0F1F;
 const RAZER_REPORT_LEN: usize = 91; // 1 report ID + 90-byte Razer report
 const TX_ID: u8 = 0x1F;
 
-const SUPPORTED: &[SupportedDevice] = &[SupportedDevice {
-    vendor: "Razer",
-    model: "Chroma Addressable RGB Controller",
-    vendor_id: RAZER_VID,
-    product_id: RAZER_CHROMA_ARGB_PID,
-}];
+const SUPPORTED: &[SupportedDevice] = &[
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Mouse Dock Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x007E,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Strider Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0C05,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Goliathus Chroma 3XL",
+        vendor_id: RAZER_VID,
+        product_id: 0x0C06,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Chroma Mug Holder",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F07,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Base Station Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F08,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Chroma HDK",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F09,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Laptop Stand Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F0D,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Chroma PC Case Lighting Kit",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F0E,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Mouse Bungee V3 Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F1D,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Chroma Addressable RGB Controller",
+        vendor_id: RAZER_VID,
+        product_id: RAZER_CHROMA_ARGB_PID,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Base Station V2 Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F20,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Thunderbolt 4 Dock Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F21,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Charging Pad Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F26,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Laptop Stand Chroma V2",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F2B,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Hanbo Chroma AIO",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F35,
+    },
+    SupportedDevice {
+        vendor: "Razer",
+        model: "Thunderbolt 5 Dock Chroma",
+        vendor_id: RAZER_VID,
+        product_id: 0x0F52,
+    },
+];
 
 pub struct RazerChromaDriver;
 
@@ -35,7 +127,9 @@ impl HidDriverPlugin for RazerChromaDriver {
     }
 
     fn matches(&self, dev: &HidDeviceInfo) -> bool {
-        dev.vendor_id == RAZER_VID && dev.product_id == RAZER_CHROMA_ARGB_PID
+        SUPPORTED
+            .iter()
+            .any(|d| d.vendor_id == dev.vendor_id && d.product_id == dev.product_id)
     }
 
     fn open(

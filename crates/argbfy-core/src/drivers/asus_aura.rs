@@ -98,6 +98,30 @@ const SUPPORTED: &[SupportedDevice] = &[
         vendor_id: ASUS_VID,
         product_id: 0x18A5,
     },
+    SupportedDevice {
+        vendor: "ASUS",
+        model: "ROG Aura Terminal",
+        vendor_id: ASUS_VID,
+        product_id: 0x1889,
+    },
+    SupportedDevice {
+        vendor: "ASUS",
+        model: "ROG Ryuo AIO",
+        vendor_id: ASUS_VID,
+        product_id: 0x1887,
+    },
+    SupportedDevice {
+        vendor: "ASUS",
+        model: "ROG Ryujin AIO",
+        vendor_id: ASUS_VID,
+        product_id: 0x18AE,
+    },
+    SupportedDevice {
+        vendor: "ASUS",
+        model: "ROG Strix LC III AIO",
+        vendor_id: ASUS_VID,
+        product_id: 0x1B29,
+    },
 ];
 
 pub struct AsusAuraDriver;

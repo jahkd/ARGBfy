@@ -10,6 +10,10 @@ pub enum ControllerError {
     Hid(String),
     #[error("network transport error: {0}")]
     Network(String),
+    #[error("serial transport error: {0}")]
+    Serial(String),
+    #[error("SMBus/I2C transport error: {0}")]
+    Smbus(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("unsupported mode '{0}' for device '{1}'")]
@@ -40,6 +44,11 @@ pub enum DeviceType {
     Cooler,
     Peripheral,
     Network,
+    Memory,
+    Gpu,
+    Storage,
+    Case,
+    PowerSupply,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

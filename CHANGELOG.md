@@ -4,6 +4,25 @@ All notable changes to ARGBfy are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- Multi-transport architecture in `argbfy-core` with production backends and deterministic in-memory mocks: `HidTransport`, `HttpTransport`, `UdpTransport`, `SerialTransport` (Linux termios / OS file handle), and `SmbusTransport` (Linux `/dev/i2c-*` pure-Rust ioctl).
+- **27 built-in drivers** and **274 verified USB VID:PIDs** (up from 9 drivers and 44 USB IDs):
+  - **New USB HID drivers:** USB-IF **HID LampArray** (Usage Page `0x0059`, deduplicated against vendor HID drivers), **Nollie / Prism8** (1/8/16/28/32CH HS/FS), and **DRGB / DeepRGB / Airgoo / YICO** (V2/V3/V4/V5).
+  - **Network drivers:** **E1.31 (sACN)**, **DDP**, **Art-Net 4 (ArtDMX)**, **Govee LAN**, **Philips WiZ**, and **Twinkly** (HTTP xled v1 + UDP 7777 realtime), alongside WLED refactored onto `HttpTransport`.
+  - **Serial strip drivers:** **Adalight** and **TPM2** over USB-Serial.
+  - **Linux SMBus/I2C drivers (opt-in via `smbus_enabled = true`):** **ENE SMBus** (G.Skill Trident Z, TeamGroup, Patriot, ADATA/XPG, ASUS Aura SMBus), **Corsair Vengeance/Dominator DRAM**, **Crucial Ballistix DRAM**, **Kingston Fury DDR4/DDR5 DRAM**, and **ASUS / Gigabyte / MSI GPU I2C**.
+- Settings tab toggle for opt-in Linux `/dev/i2c-*` SMBus/I2C probing and `i2c-dev` rule in `argbfy udev`.
+- Byte-level mock-transport unit tests for every driver plus VID:PID uniqueness and luminosity scaling conformance tests (85 workspace tests total).
+
+### Fixed
+- Corrected 4 USB VID:PID table mismatches against verified hardware IDs:
+  - Cooler Master: removed SK622 keyboard `2516:0149` and unverified `2516:0129`; mapped Small ARGB (`0x1000`), Gen 2 A1 (`0x0173`), Gen 2 A1 V2 (`0x01C9`), and Gen 2 A1 Mini (`0x01CB`).
+  - Corsair: mapped `1B1C:0C22` to Hydro H150i Pro XT and `1B1C:0C23` to iCUE LT100.
+  - MSI: moved `7B93` from vendor `0x0DB0` to `0x1462` and expanded verified `0x1462` Mystic Light motherboard IDs.
+  - Corrected model labels for Lian Li `0CF2:A105` (`Uni Hub - SL V2 v0.5`) and NZXT `1E71:200B` (`Hue 2 Motherboard`).
+
 ## [1.0.4] - 2026-12-20
 
 ### Added

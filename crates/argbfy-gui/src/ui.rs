@@ -1122,6 +1122,31 @@ impl ArgbfyApp {
             });
             ui.add_space(10.0);
             card(ui, |ui| {
+                ui.label(RichText::new("SMBus / I2C probing (RAM & GPU)").strong());
+                let mut cfg = AppConfig::load();
+                let mut enabled = cfg.smbus_enabled;
+                if ui
+                    .checkbox(
+                        &mut enabled,
+                        "Enable Linux /dev/i2c-* probing for DRAM and GPU RGB",
+                    )
+                    .changed()
+                {
+                    cfg.smbus_enabled = enabled;
+                    let _ = cfg.save();
+                    let r = self.backend.reload();
+                    self.report(r);
+                }
+                ui.label(
+                    RichText::new(
+                        "Off by default. Requires i2c-dev udev rules for non-root access.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
                 ui.label(RichText::new("Desktop integration").strong());
                 let mut auto = self.autostart;
                 if ui

@@ -231,7 +231,7 @@ fn run(cli: Cli) -> Result<(), String> {
             for desc in registry.descriptors() {
                 println!("{} [{}]: {}", desc.vendor, desc.id, desc.protocol);
                 if desc.devices.is_empty() {
-                    println!("  (network/configured endpoints)");
+                    println!("  (dynamic / configured / opt-in transport)");
                 } else {
                     for d in &desc.devices {
                         println!("  {:04x}:{:04x}  {}", d.vendor_id, d.product_id, d.model);

@@ -15,39 +15,51 @@ const PACKET_LEN: usize = 65;
 const SUPPORTED: &[SupportedDevice] = &[
     SupportedDevice {
         vendor: "Lian Li",
-        model: "Uni Hub SL",
+        model: "Uni Hub - SL",
         vendor_id: LIANLI_VID,
         product_id: 0xA100,
     },
     SupportedDevice {
         vendor: "Lian Li",
-        model: "Uni Hub AL",
+        model: "Uni Hub - AL",
         vendor_id: LIANLI_VID,
         product_id: 0xA101,
     },
     SupportedDevice {
         vendor: "Lian Li",
-        model: "Uni Hub SL-Infinity",
+        model: "Uni Hub - SL Infinity",
         vendor_id: LIANLI_VID,
         product_id: 0xA102,
     },
     SupportedDevice {
         vendor: "Lian Li",
-        model: "Uni Hub SLv2",
+        model: "Uni Hub - SL V2",
         vendor_id: LIANLI_VID,
         product_id: 0xA103,
     },
     SupportedDevice {
         vendor: "Lian Li",
-        model: "Uni Hub ALv2",
+        model: "Uni Hub - AL V2",
         vendor_id: LIANLI_VID,
         product_id: 0xA104,
     },
     SupportedDevice {
         vendor: "Lian Li",
-        model: "Strimer Plus Controller",
+        model: "Uni Hub - SL V2 v0.5",
         vendor_id: LIANLI_VID,
         product_id: 0xA105,
+    },
+    SupportedDevice {
+        vendor: "Lian Li",
+        model: "Strimer L-Connect Controller",
+        vendor_id: LIANLI_VID,
+        product_id: 0xA200,
+    },
+    SupportedDevice {
+        vendor: "Lian Li",
+        model: "GA II Trinity AIO",
+        vendor_id: 0x0416,
+        product_id: 0x7373,
     },
 ];
 
@@ -64,7 +76,9 @@ impl HidDriverPlugin for LianLiDriver {
     }
 
     fn matches(&self, dev: &HidDeviceInfo) -> bool {
-        dev.vendor_id == LIANLI_VID && SUPPORTED.iter().any(|d| d.product_id == dev.product_id)
+        SUPPORTED
+            .iter()
+            .any(|d| d.vendor_id == dev.vendor_id && d.product_id == dev.product_id)
     }
 
     fn open(

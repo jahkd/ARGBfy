@@ -6,6 +6,129 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E131Endpoint {
+    pub host: String,
+    #[serde(default = "default_e131_port")]
+    pub port: u16,
+    #[serde(default = "default_universe")]
+    pub universe: u16,
+    #[serde(default = "default_start_channel")]
+    pub start_channel: u16,
+    #[serde(default = "default_led_count")]
+    pub led_count: usize,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdpEndpoint {
+    pub host: String,
+    #[serde(default = "default_ddp_port")]
+    pub port: u16,
+    #[serde(default = "default_led_count")]
+    pub led_count: usize,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtNetEndpoint {
+    pub host: String,
+    #[serde(default = "default_artnet_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub universe: u16,
+    #[serde(default = "default_led_count")]
+    pub led_count: usize,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoveeEndpoint {
+    pub host: String,
+    #[serde(default = "default_govee_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizEndpoint {
+    pub host: String,
+    #[serde(default = "default_wiz_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwinklyEndpoint {
+    pub host: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialStripProtocol {
+    Adalight,
+    Tpm2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialStripConfig {
+    pub port: String,
+    pub protocol: SerialStripProtocol,
+    #[serde(default = "default_baud_rate")]
+    pub baud_rate: u32,
+    #[serde(default = "default_led_count")]
+    pub led_count: usize,
+    #[serde(default)]
+    pub name: String,
+}
+
+fn default_luminosity() -> u8 {
+    100
+}
+
+fn default_e131_port() -> u16 {
+    5568
+}
+
+fn default_ddp_port() -> u16 {
+    4048
+}
+
+fn default_artnet_port() -> u16 {
+    6454
+}
+
+fn default_govee_port() -> u16 {
+    4003
+}
+
+fn default_wiz_port() -> u16 {
+    38899
+}
+
+fn default_universe() -> u16 {
+    1
+}
+
+fn default_start_channel() -> u16 {
+    1
+}
+
+fn default_led_count() -> usize {
+    60
+}
+
+fn default_baud_rate() -> u32 {
+    115_200
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Default luminosity percentage (0..=100) when applying profiles or colors.
@@ -20,13 +143,34 @@ pub struct AppConfig {
     /// Optional WLED HTTP endpoints (e.g. ["192.168.1.42", "http://wled.local"]).
     #[serde(default)]
     pub wled_endpoints: Vec<String>,
+    /// Optional E1.31 (sACN) UDP endpoints.
+    #[serde(default)]
+    pub e131_endpoints: Vec<E131Endpoint>,
+    /// Optional DDP (Distributed Display Protocol) UDP endpoints.
+    #[serde(default)]
+    pub ddp_endpoints: Vec<DdpEndpoint>,
+    /// Optional Art-Net 4 (ArtDMX) UDP endpoints.
+    #[serde(default)]
+    pub artnet_endpoints: Vec<ArtNetEndpoint>,
+    /// Optional Govee LAN UDP endpoints.
+    #[serde(default)]
+    pub govee_endpoints: Vec<GoveeEndpoint>,
+    /// Optional Philips WiZ LAN UDP endpoints.
+    #[serde(default)]
+    pub wiz_endpoints: Vec<WizEndpoint>,
+    /// Optional Twinkly HTTP+UDP endpoints.
+    #[serde(default)]
+    pub twinkly_endpoints: Vec<TwinklyEndpoint>,
+    /// Optional USB-serial LED strips (Adalight, TPM2).
+    #[serde(default)]
+    pub serial_strips: Vec<SerialStripConfig>,
+    /// Opt-in Linux SMBus/I2C probing for DRAM (ENE/Corsair/Crucial/Kingston) and GPUs.
+    /// Defaults to false so SMBus/I2C buses are never touched without explicit user consent.
+    #[serde(default)]
+    pub smbus_enabled: bool,
     /// Profile applied by 'argbfy daemon' at startup when no --profile flag is given.
     #[serde(default)]
     pub startup_profile: Option<String>,
-}
-
-fn default_luminosity() -> u8 {
-    100
 }
 
 impl Default for AppConfig {
@@ -36,6 +180,14 @@ impl Default for AppConfig {
             luminosity_curve: LuminosityCurve::Perceptual,
             zone_sizes: BTreeMap::new(),
             wled_endpoints: Vec::new(),
+            e131_endpoints: Vec::new(),
+            ddp_endpoints: Vec::new(),
+            artnet_endpoints: Vec::new(),
+            govee_endpoints: Vec::new(),
+            wiz_endpoints: Vec::new(),
+            twinkly_endpoints: Vec::new(),
+            serial_strips: Vec::new(),
+            smbus_enabled: false,
             startup_profile: None,
         }
     }
@@ -116,15 +268,33 @@ mod tests {
     fn config_roundtrips_toml() {
         let mut cfg = AppConfig {
             default_luminosity: 65,
+            smbus_enabled: true,
             ..Default::default()
         };
         cfg.wled_endpoints.push("192.168.1.50".into());
+        cfg.artnet_endpoints.push(ArtNetEndpoint {
+            host: "192.168.1.60".into(),
+            port: 6454,
+            universe: 0,
+            led_count: 120,
+            name: "Desk Strip".into(),
+        });
+        cfg.serial_strips.push(SerialStripConfig {
+            port: "/dev/ttyUSB0".into(),
+            protocol: SerialStripProtocol::Adalight,
+            baud_rate: 115_200,
+            led_count: 60,
+            name: "Ambient Strip".into(),
+        });
         cfg.set_zone_size("0b05:19af:9876543210", 1, 4, 120);
 
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let decoded: AppConfig = toml::from_str(&raw).unwrap();
         assert_eq!(decoded.default_luminosity, 65);
+        assert!(decoded.smbus_enabled);
         assert_eq!(decoded.wled_endpoints, vec!["192.168.1.50"]);
+        assert_eq!(decoded.artnet_endpoints.len(), 1);
+        assert_eq!(decoded.serial_strips.len(), 1);
         assert_eq!(decoded.zone_sizes["0b05:19af:9876543210"][1], 120);
     }
 }
