@@ -1,0 +1,583 @@
+//! On-demand GitHub Releases update checker and confirm-before-upgrade installer.
+//!
+//! Network access happens ONLY when the user explicitly clicks "Check for Updates"
+//! in the GUI or runs "argbfy upgrade" on the CLI. ARGBfy never contacts GitHub
+//! automatically on startup.
+
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::fmt;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use tar::Archive;
+use thiserror::Error;
+
+pub const DEFAULT_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/jahkd/ARGBfy/releases/latest";
+pub const REPO_URL: &str = "https://github.com/jahkd/ARGBfy";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Error)]
+pub enum UpdateError {
+    #[error("no GitHub releases published yet for {REPO_URL}")]
+    NoReleasesPublished,
+    #[error("network request failed: {0}")]
+    Network(String),
+    #[error("invalid version string '{0}'")]
+    InvalidVersion(String),
+    #[error("no compatible release asset found for {os}-{arch}")]
+    NoCompatibleAsset { os: String, arch: String },
+    #[error("SHA-256 checksum mismatch for {asset}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        asset: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("invalid checksum file format")]
+    InvalidChecksumFile,
+    #[error("unsafe archive entry path '{0}'")]
+    UnsafeArchivePath(String),
+    #[error("release archive did not contain expected binaries (argbfy)")]
+    MissingBinaries,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, UpdateError>;
+
+/// Parsed Semantic Version (major.minor.patch with optional prerelease tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+        if trimmed.is_empty() {
+            return Err(UpdateError::InvalidVersion(raw.to_string()));
+        }
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, prerelease) = match without_build.split_once('-') {
+            Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
+            Some(_) => return Err(UpdateError::InvalidVersion(raw.to_string())),
+            None => (without_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            return Err(UpdateError::InvalidVersion(raw.to_string()));
+        }
+        let major = parts[0]
+            .parse::<u64>()
+            .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+        let minor = parts[1]
+            .parse::<u64>()
+            .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+        let patch = parts[2]
+            .parse::<u64>()
+            .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for SemVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.prerelease {
+            Some(pre) => write!(f, "{}.{}.{}-{}", self.major, self.minor, self.patch, pre),
+            None => write!(f, "{}.{}.{}", self.major, self.minor, self.patch),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseUpdateInfo {
+    pub current_version: SemVer,
+    pub latest_version: SemVer,
+    pub tag_name: String,
+    pub release_url: String,
+    pub release_notes: String,
+    pub archive_asset: Option<ReleaseAsset>,
+    pub checksum_asset: Option<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateCheckOutcome {
+    UpToDate { current: SemVer, latest: SemVer },
+    UpdateAvailable(ReleaseUpdateInfo),
+}
+
+#[derive(Debug, Clone)]
+pub struct UpgradeReport {
+    pub installed_version: SemVer,
+    pub installed_binaries: Vec<PathBuf>,
+    pub checksum_verified: bool,
+    pub service_restarted: bool,
+    pub notes: Vec<String>,
+}
+
+/// Select the best matching archive and optional SHA-256 checksum asset for (os, arch).
+pub fn select_assets(
+    assets: &[ReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> (Option<ReleaseAsset>, Option<ReleaseAsset>) {
+    let target_triple = match (os, arch) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => "",
+    };
+    let short_tag = format!("{os}-{arch}");
+
+    let archive = assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".tar.gz")
+                && (n.contains(&short_tag)
+                    || (!target_triple.is_empty() && n.contains(target_triple)))
+        })
+        .cloned();
+
+    let checksum = if let Some(ref arc) = archive {
+        let exact_sha = format!("{}.sha256", arc.name);
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&exact_sha))
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_uppercase();
+                    n == "SHA256SUMS" || n == "SHA256SUMS.TXT" || n.ends_with(".SHA256")
+                })
+            })
+            .cloned()
+    } else {
+        None
+    };
+
+    (archive, checksum)
+}
+
+/// Parse a SHA256SUMS or single-file .sha256 document and return the expected hex digest for asset_name.
+pub fn parse_sha256_for_asset(content: &str, asset_name: &str) -> Result<String> {
+    let mut single_hash: Option<String> = None;
+    let mut valid_lines = 0usize;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let hash = match parts.next() {
+            Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                h.to_ascii_lowercase()
+            }
+            _ => continue,
+        };
+        valid_lines += 1;
+        if let Some(fname) = parts.next() {
+            let clean = fname
+                .trim_start_matches('*')
+                .rsplit('/')
+                .next()
+                .unwrap_or(fname);
+            if clean == asset_name {
+                return Ok(hash);
+            }
+        } else {
+            single_hash = Some(hash);
+        }
+    }
+
+    if valid_lines == 1 {
+        if let Some(h) = single_hash {
+            return Ok(h);
+        }
+    }
+    Err(UpdateError::InvalidChecksumFile)
+}
+
+/// Compute lowercase hex SHA-256 of bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Verify bytes against a SHA256SUMS/.sha256 manifest. Fails closed on mismatch.
+pub fn verify_sha256(bytes: &[u8], checksum_doc: &str, asset_name: &str) -> Result<()> {
+    let expected = parse_sha256_for_asset(checksum_doc, asset_name)?;
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(UpdateError::ChecksumMismatch {
+            asset: asset_name.to_string(),
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Query GitHub Releases for the latest release and compare against CURRENT_VERSION.
+pub fn check_for_updates() -> Result<UpdateCheckOutcome> {
+    check_for_updates_from(DEFAULT_RELEASE_API_URL, CURRENT_VERSION)
+}
+
+pub fn check_for_updates_from(api_url: &str, current_version: &str) -> Result<UpdateCheckOutcome> {
+    let current = SemVer::parse(current_version)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build();
+    let resp = agent
+        .get(api_url)
+        .set("User-Agent", &format!("ARGBfy/{current_version}"))
+        .set("Accept", "application/vnd.github+json")
+        .call();
+
+    let release: GitHubRelease = match resp {
+        Ok(r) => r
+            .into_json()
+            .map_err(|e| UpdateError::Network(format!("invalid release JSON: {e}")))?,
+        Err(ureq::Error::Status(404, _)) => return Err(UpdateError::NoReleasesPublished),
+        Err(e) => return Err(UpdateError::Network(e.to_string())),
+    };
+
+    evaluate_release(
+        &current,
+        release,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub fn evaluate_release(
+    current: &SemVer,
+    release: GitHubRelease,
+    os: &str,
+    arch: &str,
+) -> Result<UpdateCheckOutcome> {
+    let latest = SemVer::parse(&release.tag_name)?;
+    if latest <= *current {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: current.clone(),
+            latest,
+        });
+    }
+    let (archive_asset, checksum_asset) = select_assets(&release.assets, os, arch);
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseUpdateInfo {
+        current_version: current.clone(),
+        latest_version: latest,
+        tag_name: release.tag_name,
+        release_url: if release.html_url.is_empty() {
+            format!("{REPO_URL}/releases")
+        } else {
+            release.html_url
+        },
+        release_notes: release.body,
+        archive_asset,
+        checksum_asset,
+    }))
+}
+
+fn download_bytes(url: &str) -> Result<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(url)
+        .set("User-Agent", &format!("ARGBfy/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(128 * 1024 * 1024)
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Safely extract argbfy and argbfy-gui binaries from a .tar.gz archive into dest_dir,
+/// atomically replacing existing binaries via temp-file + rename.
+pub fn extract_and_install_binaries(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dest_dir)?;
+    let decoder = GzDecoder::new(tar_gz_bytes);
+    let mut archive = Archive::new(decoder);
+    let mut installed = Vec::new();
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+
+        for comp in path.components() {
+            if matches!(
+                comp,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(UpdateError::UnsafeArchivePath(path.display().to_string()));
+            }
+        }
+
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let file_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) if n == "argbfy" || n == "argbfy-gui" => n.to_string(),
+            _ => continue,
+        };
+
+        let tmp_path = dest_dir.join(format!(".{file_name}.new.{}", std::process::id()));
+        let final_path = dest_dir.join(&file_name);
+
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        std::fs::write(&tmp_path, &data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp_path, &final_path)?;
+        installed.push(final_path);
+    }
+
+    if !installed
+        .iter()
+        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("argbfy"))
+    {
+        return Err(UpdateError::MissingBinaries);
+    }
+    Ok(installed)
+}
+
+/// Default install directory (~/.local/bin).
+pub fn default_install_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("bin")
+}
+
+/// Download, verify (if checksum asset present), atomically install into ~/.local/bin,
+/// and restart argbfy.service when active.
+pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
+    let asset = info
+        .archive_asset
+        .as_ref()
+        .ok_or_else(|| UpdateError::NoCompatibleAsset {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+        })?;
+
+    let archive_bytes = download_bytes(&asset.browser_download_url)?;
+    let mut checksum_verified = false;
+    let mut notes = Vec::new();
+
+    if let Some(ref sha_asset) = info.checksum_asset {
+        let sha_bytes = download_bytes(&sha_asset.browser_download_url)?;
+        let sha_doc = String::from_utf8_lossy(&sha_bytes);
+        verify_sha256(&archive_bytes, &sha_doc, &asset.name)?;
+        checksum_verified = true;
+        notes.push(format!("Verified SHA-256 against {}", sha_asset.name));
+    } else {
+        notes.push("No SHA256SUMS asset attached to release; skipped checksum check".into());
+    }
+
+    let install_dir = default_install_dir();
+    let installed_binaries = extract_and_install_binaries(&archive_bytes, &install_dir)?;
+
+    let service_restarted = restart_user_service();
+    if service_restarted {
+        notes.push("Restarted systemd user service argbfy.service".into());
+    }
+
+    Ok(UpgradeReport {
+        installed_version: info.latest_version.clone(),
+        installed_binaries,
+        checksum_verified,
+        service_restarted,
+        notes,
+    })
+}
+
+fn restart_user_service() -> bool {
+    let is_active = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "argbfy.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !is_active {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["--user", "restart", "argbfy.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    #[test]
+    fn semver_parsing_and_ordering() {
+        let v010 = SemVer::parse("v0.1.0").unwrap();
+        let v020 = SemVer::parse("0.2.0").unwrap();
+        let v020_rc1 = SemVer::parse("v0.2.0-rc.1").unwrap();
+        let v020_beta = SemVer::parse("0.2.0-beta.1").unwrap();
+        assert!(v010 < v020_beta);
+        assert!(v020_beta < v020_rc1);
+        assert!(v020_rc1 < v020);
+        assert_eq!(
+            SemVer::parse("v1.2.3+build.4").unwrap().to_string(),
+            "1.2.3"
+        );
+
+        assert!(SemVer::parse("").is_err());
+        assert!(SemVer::parse("v1.2").is_err());
+        assert!(SemVer::parse("v1.2.x").is_err());
+        assert!(SemVer::parse("v1.2.3-").is_err());
+    }
+
+    #[test]
+    fn evaluates_release_and_selects_assets() {
+        let release = GitHubRelease {
+            tag_name: "v0.2.0".into(),
+            name: "ARGBfy v0.2.0".into(),
+            body: "Changelog".into(),
+            html_url: "https://github.com/jahkd/ARGBfy/releases/tag/v0.2.0".into(),
+            assets: vec![
+                ReleaseAsset {
+                    name: "argbfy-linux-x86_64.tar.gz".into(),
+                    browser_download_url: "https://example.invalid/a.tar.gz".into(),
+                    size: 1234,
+                },
+                ReleaseAsset {
+                    name: "SHA256SUMS".into(),
+                    browser_download_url: "https://example.invalid/SHA256SUMS".into(),
+                    size: 100,
+                },
+            ],
+        };
+        let cur = SemVer::parse("0.1.0").unwrap();
+        match evaluate_release(&cur, release.clone(), "linux", "x86_64").unwrap() {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.latest_version.to_string(), "0.2.0");
+                assert_eq!(
+                    info.archive_asset.as_ref().unwrap().name,
+                    "argbfy-linux-x86_64.tar.gz"
+                );
+                assert_eq!(info.checksum_asset.as_ref().unwrap().name, "SHA256SUMS");
+            }
+            other => panic!("expected update available, got {other:?}"),
+        }
+
+        let same = SemVer::parse("0.2.0").unwrap();
+        assert!(matches!(
+            evaluate_release(&same, release, "linux", "x86_64").unwrap(),
+            UpdateCheckOutcome::UpToDate { .. }
+        ));
+    }
+
+    #[test]
+    fn sha256_verification_passes_and_fails_closed() {
+        let payload = b"argbfy-release-tarball-payload";
+        let good_hash = sha256_hex(payload);
+        let manifest = format!("{good_hash}  argbfy-linux-x86_64.tar.gz\n");
+        verify_sha256(payload, &manifest, "argbfy-linux-x86_64.tar.gz").unwrap();
+
+        let bad_manifest = format!("{}  argbfy-linux-x86_64.tar.gz\n", "0".repeat(64));
+        assert!(matches!(
+            verify_sha256(payload, &bad_manifest, "argbfy-linux-x86_64.tar.gz"),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn extracts_binaries_safely_and_atomically() {
+        let mut tar_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut tar_buf, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            for (name, body) in [
+                ("argbfy", b"#!/bin/sh\necho cli\n".as_slice()),
+                ("argbfy-gui", b"#!/bin/sh\necho gui\n".as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, body).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("argbfy-updater-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let installed = extract_and_install_binaries(&tar_buf, &dir).unwrap();
+        assert_eq!(installed.len(), 2);
+        assert!(dir.join("argbfy").is_file());
+        assert!(dir.join("argbfy-gui").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

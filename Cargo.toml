@@ -18,9 +18,12 @@ description = "Standalone multi-vendor RGB/ARGB hardware controller with luminos
 argbfy-core = { path = "crates/argbfy-core" }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6.0"
+flate2 = "1.0"
 hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
 thiserror = "2.0"
 toml = "0.8"
-ureq = { version = "2.12", default-features = false, features = ["json"] }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

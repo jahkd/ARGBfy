@@ -9,6 +9,9 @@ use argbfy_core::profile::{
     delete_profile, is_builtin, list_profiles, save_profile_to, Profile, ProfileCategory,
     ProfileEffect,
 };
+use argbfy_core::updater::{
+    check_for_updates, install_update, ReleaseUpdateInfo, UpdateCheckOutcome, UpgradeReport,
+};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -30,6 +33,7 @@ enum Tab {
     Profiles,
     Devices,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +82,21 @@ pub struct ArgbfyApp {
     message: Option<(String, bool, Instant)>,
     raise_rx: Option<Receiver<()>>,
     last_refresh: Instant,
+    app_icon_tex: Option<egui::TextureHandle>,
+    update_state: UpdateState,
+    update_check_rx: Option<Receiver<Result<UpdateCheckOutcome, String>>>,
+    update_install_rx: Option<Receiver<Result<UpgradeReport, String>>>,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { current: String, latest: String },
+    Available(ReleaseUpdateInfo),
+    Installing(String),
+    Installed(UpgradeReport),
+    Error(String),
 }
 
 fn c32(c: Rgb) -> Color32 {
@@ -182,6 +201,10 @@ impl ArgbfyApp {
             message: None,
             raise_rx,
             last_refresh: Instant::now(),
+            app_icon_tex: load_app_icon_texture(&cc.egui_ctx),
+            update_state: UpdateState::Idle,
+            update_check_rx: None,
+            update_install_rx: None,
         }
     }
 
@@ -317,6 +340,7 @@ impl ArgbfyApp {
                     (Tab::Profiles, "Profiles"),
                     (Tab::Devices, "Devices & Zones"),
                     (Tab::Settings, "Settings & System"),
+                    (Tab::About, "About ARGBfy"),
                 ] {
                     let selected = self.tab == tab;
                     let text = RichText::new(label).size(15.0).color(if selected {
@@ -383,23 +407,37 @@ impl ArgbfyApp {
                         if released {
                             self.lum_dragging = false;
                         }
-                        if let Err(e) = r {
-                            self.error(e);
-                        } else if released {
-                            self.refresh();
+                        match r {
+                            Ok(out) => {
+                                if !out.warnings.is_empty() {
+                                    self.info(out.warnings.join(" | "));
+                                }
+                                if released {
+                                    self.refresh();
+                                }
+                            }
+                            Err(e) => self.error(e),
                         }
                     }
                     ui.separator();
                     let mut perceptual = self.curve == LuminosityCurve::Perceptual;
+                    let mut curve_changed = false;
                     if ui
                         .selectable_label(perceptual, "Perceptual gamma 2.2")
                         .clicked()
+                        && !perceptual
                     {
                         perceptual = true;
                         self.curve = LuminosityCurve::Perceptual;
+                        curve_changed = true;
                     }
-                    if ui.selectable_label(!perceptual, "Linear").clicked() {
+                    if ui.selectable_label(!perceptual, "Linear").clicked() && perceptual {
                         self.curve = LuminosityCurve::Linear;
+                        curve_changed = true;
+                    }
+                    if curve_changed {
+                        let r = self.backend.set_luminosity(self.luminosity, self.curve);
+                        self.report(r);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -838,7 +876,7 @@ impl ArgbfyApp {
                         &name,
                         Some(self.luminosity),
                         self.curve,
-                        self.target,
+                        Target::All,
                     );
                     self.report(r);
                 }
@@ -1486,6 +1524,321 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+fn load_app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let (rgba, w, h) = window_icon_rgba()?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    Some(ctx.load_texture("argbfy-app-icon", image, egui::TextureOptions::LINEAR))
+}
+
+impl ArgbfyApp {
+    fn poll_update_channels(&mut self) {
+        if let Some(rx) = &self.update_check_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_check_rx = None;
+                self.update_state = match res {
+                    Ok(UpdateCheckOutcome::UpToDate { current, latest }) => UpdateState::UpToDate {
+                        current: current.to_string(),
+                        latest: latest.to_string(),
+                    },
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => UpdateState::Available(info),
+                    Err(e) => UpdateState::Error(e),
+                };
+            }
+        }
+        if let Some(rx) = &self.update_install_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_install_rx = None;
+                match res {
+                    Ok(report) => {
+                        self.info(format!("Upgraded to v{}", report.installed_version));
+                        self.update_state = UpdateState::Installed(report);
+                    }
+                    Err(e) => {
+                        self.error(format!("Upgrade failed: {e}"));
+                        self.update_state = UpdateState::Error(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_update_check(&mut self) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_check_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = check_for_updates().map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn start_update_install(&mut self, info: ReleaseUpdateInfo) {
+        let ver = info.latest_version.to_string();
+        self.update_state = UpdateState::Installing(ver);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_install_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = install_update(&info).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    fn about_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("About ARGBfy");
+        ui.add_space(10.0);
+
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(10.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.app_icon_tex {
+                        ui.image((tex.id(), egui::vec2(64.0, 64.0)));
+                    } else {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                        paint_ring(ui.painter(), rect);
+                    }
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("ARGBfy").size(24.0).strong());
+                        ui.label(
+                            RichText::new(
+                                "Standalone multi-vendor RGB/ARGB hardware controller with luminosity control and profiles",
+                            )
+                            .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "Version: v{}   |   Commit: {}   |   Built: {}",
+                            env!("CARGO_PKG_VERSION"),
+                            env!("ARGBFY_GIT_SHORT"),
+                            env!("ARGBFY_BUILD_DATE")
+                        ));
+                        ui.label(
+                            RichText::new(format!("Full commit: {}", env!("ARGBFY_GIT_HASH")))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                egui::Grid::new("about-meta-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Author").color(MUTED));
+                        ui.label("Jahanzaib Durrani <me@jahanzaibdurrani.com>");
+                        ui.end_row();
+                        ui.label(RichText::new("License").color(MUTED));
+                        ui.label("MIT License");
+                        ui.end_row();
+                        ui.label(RichText::new("Repository").color(MUTED));
+                        ui.hyperlink_to(
+                            "https://github.com/jahkd/ARGBfy",
+                            "https://github.com/jahkd/ARGBfy",
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Privacy / Offline").color(MUTED));
+                        ui.label(
+                            "100% local assets; GitHub Releases is contacted only when you click Check for Updates.",
+                        );
+                        ui.end_row();
+                    });
+            });
+
+        ui.add_space(14.0);
+
+        // --- Built-in confirm-before-upgrade card ---
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(10.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Updates").size(17.0).strong());
+                ui.label(
+                    RichText::new(
+                        "Check GitHub Releases on demand. Downloads are verified against SHA256SUMS when provided and require your confirmation before installing.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+
+                let busy = matches!(
+                    self.update_state,
+                    UpdateState::Checking | UpdateState::Installing(_)
+                );
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Check for Updates").fill(ACCENT.gamma_multiply(0.7)),
+                    )
+                    .clicked()
+                {
+                    self.start_update_check();
+                }
+
+                ui.add_space(10.0);
+                let state_snapshot = self.update_state.clone();
+                match state_snapshot {
+                    UpdateState::Idle => {
+                        ui.label(
+                            RichText::new("No update check run in this session.").color(MUTED),
+                        );
+                    }
+                    UpdateState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking https://api.github.com/repos/jahkd/ARGBfy/releases/latest ...");
+                        });
+                    }
+                    UpdateState::UpToDate { current, latest } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "You are up to date (installed v{current}, latest v{latest})."
+                            ))
+                            .color(Color32::from_rgb(0x3d, 0xdc, 0x84)),
+                        );
+                    }
+                    UpdateState::Available(info) => {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(0x23, 0x26, 0x3a))
+                            .stroke(Stroke::new(1.0, ACCENT))
+                            .corner_radius(8.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Update available: v{} -> v{}",
+                                        info.current_version, info.latest_version
+                                    ))
+                                    .size(15.0)
+                                    .strong(),
+                                );
+                                if let Some(asset) = &info.archive_asset {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Package: {} ({} bytes)",
+                                            asset.name, asset.size
+                                        ))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "No prebuilt Linux archive attached to this release.",
+                                        )
+                                        .color(Color32::from_rgb(0xff, 0xb0, 0x20)),
+                                    );
+                                }
+                                if !info.release_notes.trim().is_empty() {
+                                    ui.add_space(6.0);
+                                    let preview: String = info
+                                        .release_notes
+                                        .lines()
+                                        .take(10)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    ui.label(RichText::new(preview).size(12.0).color(MUTED));
+                                }
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    let can_install = info.archive_asset.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            can_install,
+                                            egui::Button::new(
+                                                RichText::new("Install & Upgrade")
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_update_install(info.clone());
+                                    }
+                                    if ui.button("Not now").clicked() {
+                                        self.update_state = UpdateState::Idle;
+                                    }
+                                });
+                            });
+                    }
+                    UpdateState::Installing(ver) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!(
+                                "Downloading, verifying SHA-256, and installing v{ver} into ~/.local/bin ..."
+                            ));
+                        });
+                    }
+                    UpdateState::Installed(report) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Installed ARGBfy v{}. Restart the GUI window to run the new binary.",
+                                report.installed_version
+                            ))
+                            .color(Color32::from_rgb(0x3d, 0xdc, 0x84)),
+                        );
+                        for note in &report.notes {
+                            ui.label(RichText::new(format!("- {note}")).size(12.0).color(MUTED));
+                        }
+                    }
+                    UpdateState::Error(err) => {
+                        ui.label(
+                            RichText::new(format!("Update check/install note: {err}"))
+                                .color(Color32::from_rgb(0xff, 0xb0, 0x20)),
+                        );
+                    }
+                }
+            });
+
+        ui.add_space(14.0);
+
+        // --- Supported Controller Families Summary ---
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(10.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Supported Controller Families")
+                        .size(17.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                let registry = DriverRegistry::new();
+                egui::Grid::new("about-drivers-grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Vendor").strong());
+                        ui.label(RichText::new("Driver ID").strong());
+                        ui.label(RichText::new("Protocol").strong());
+                        ui.end_row();
+                        for desc in registry.descriptors() {
+                            ui.label(desc.vendor);
+                            ui.label(desc.id);
+                            ui.label(RichText::new(desc.protocol).color(MUTED));
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+}
+
 impl eframe::App for ArgbfyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(rx) = &self.raise_rx {
@@ -1495,6 +1848,7 @@ impl eframe::App for ArgbfyApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+        self.poll_update_channels();
         if self.last_refresh.elapsed() > Duration::from_secs(3) {
             self.refresh();
         }
@@ -1517,6 +1871,7 @@ impl eframe::App for ArgbfyApp {
                         Tab::Profiles => self.profiles_tab(ui),
                         Tab::Devices => self.devices_tab(ui),
                         Tab::Settings => self.settings_tab(ui),
+                        Tab::About => self.about_tab(ui),
                     });
             });
     }
