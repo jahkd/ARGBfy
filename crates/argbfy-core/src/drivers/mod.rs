@@ -446,8 +446,8 @@ impl DriverRegistry {
             out.push_str(&format!("# {} ({})\n", desc.vendor, desc.protocol));
             for dev in &desc.devices {
                 out.push_str(&format!(
-                    "SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", MODE=\"0660\", TAG+=\"uaccess\" # {}\n",
-                    dev.vendor_id, dev.product_id, dev.model
+                    "# {}\nSUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+                    dev.model, dev.vendor_id, dev.product_id
                 ));
             }
             out.push('\n');
@@ -489,6 +489,23 @@ mod tests {
         assert!(rules.contains(r#"idVendor}=="3061", ATTRS{idProduct}=="4714""#));
         assert!(rules.contains(r#"idVendor}=="2486", ATTRS{idProduct}=="3204""#));
         assert!(rules.contains(r#"SUBSYSTEM=="i2c-dev""#));
+        let mut rule_lines = 0usize;
+        for (idx, line) in rules.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            assert!(
+                !trimmed.contains('#'),
+                "udev rule on line {} contains inline comment: {line}",
+                idx + 1
+            );
+            rule_lines += 1;
+        }
+        assert!(
+            rule_lines >= 1200,
+            "expected at least 1200 udev rule lines, got {rule_lines}"
+        );
 
         let mut transport = MockHidTransport::new();
         let asus_handle = MockHidHandle::new();

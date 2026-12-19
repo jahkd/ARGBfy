@@ -4,6 +4,14 @@ All notable changes to ARGBfy are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-20
+
+### Fixed
+- **Reduced USB HID bus traffic during software dimming:** lowered the daemon software-dimming animation loop from 20 FPS to 10 FPS (`FRAME_INTERVAL_MS = 100`) and added per-`(device, zone)` RGB frame deduplication (`FrameCache`) to skip strictly identical quantized frames.
+- **Reaped spawned GUI child processes:** reaped `argbfy-gui` children spawned by the Linux tray and single-instance launcher via a detached waiter thread so exiting windows never leave `<defunct>` zombie processes.
+- **Fixed `60-argbfy.rules` udev rule syntax:** moved model comments onto standalone comment lines above each rule so `udevadm verify` passes with zero errors on systemd 259 while keeping all 1,220 device permissions unchanged.
+- **Eliminated unnecessary 500 ms idle GUI repaints:** replaced unconditional 500 ms repaint polling in `argbfy-gui` with event-driven repaint wakeups for tray/CLI window commands and update threads, waking on a 3 s background status refresh interval (or sooner for expiring toasts and in-flight updates).
+
 ## [1.1.1] - 2026-12-20
 
 ### Added

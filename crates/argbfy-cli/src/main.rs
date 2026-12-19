@@ -862,6 +862,7 @@ impl SoftwareAnimator {
             .name("argbfy-animator".into())
             .spawn(move || {
                 let started = Instant::now();
+                let mut cache = argbfy_core::animation::FrameCache::new();
                 while gen_flag.load(Ordering::SeqCst) == generation {
                     let pct = lum.load(Ordering::Relaxed);
                     let curve = if linear.load(Ordering::Relaxed) {
@@ -895,8 +896,13 @@ impl SoftwareAnimator {
                                     target.color,
                                 );
                                 let scaled = scale_colors(&frame, pct, curve);
-                                if let Err(e) = ctrl.set_zone_leds(zi, &scaled) {
-                                    eprintln!("[daemon] animation frame failed: {e}");
+                                if cache.has_changed(target.device, zi, &scaled) {
+                                    match ctrl.set_zone_leds(zi, &scaled) {
+                                        Ok(()) => cache.record(target.device, zi, scaled),
+                                        Err(e) => {
+                                            eprintln!("[daemon] animation frame failed: {e}");
+                                        }
+                                    }
                                 }
                             }
                         }

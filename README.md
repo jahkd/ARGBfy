@@ -39,15 +39,15 @@ Download the package for your architecture from [GitHub Releases](https://github
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./argbfy_1.1.1_amd64.deb
+sudo apt install ./argbfy_1.1.2_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install ./argbfy-1.1.1-1.x86_64.rpm
+sudo dnf install ./argbfy-1.1.2-1.x86_64.rpm
 
 # AppImage
-chmod +x argbfy-1.1.1-linux-x86_64.AppImage
-./argbfy-1.1.1-linux-x86_64.AppImage            # opens the GUI
-./argbfy-1.1.1-linux-x86_64.AppImage --cli list # runs the CLI
+chmod +x argbfy-1.1.2-linux-x86_64.AppImage
+./argbfy-1.1.2-linux-x86_64.AppImage            # opens the GUI
+./argbfy-1.1.2-linux-x86_64.AppImage --cli list # runs the CLI
 
 # Portable archive
 tar -xzf argbfy-linux-x86_64.tar.gz

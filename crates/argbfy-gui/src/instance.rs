@@ -30,6 +30,20 @@ impl WindowCommand {
     }
 }
 
+/// Spawns a child process and reaps it on a detached background thread once it
+/// exits so long-lived parent processes (such as the tray) never leave zombies.
+#[cfg(any(unix, test))]
+fn spawn_reaped(cmd: &mut std::process::Command) -> std::io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name("argbfy-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
@@ -75,12 +89,12 @@ mod unix_impl {
             return;
         }
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg("--minimized")
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--minimized")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+                .stderr(std::process::Stdio::null());
+            let _ = spawn_reaped(&mut cmd);
         }
     }
 
@@ -90,7 +104,9 @@ mod unix_impl {
             return;
         }
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg("--window").spawn();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--window");
+            let _ = spawn_reaped(&mut cmd);
         }
     }
 
@@ -100,9 +116,9 @@ mod unix_impl {
             return;
         }
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .args(["--window", "--check-updates"])
-                .spawn();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["--window", "--check-updates"]);
+            let _ = spawn_reaped(&mut cmd);
         }
     }
 
@@ -187,5 +203,32 @@ mod tests {
             Some(WindowCommand::CheckUpdates)
         );
         assert_eq!(WindowCommand::parse("unknown"), None);
+    }
+
+    #[test]
+    fn spawn_reaped_reaps_short_lived_child() {
+        #[cfg(unix)]
+        let mut cmd = std::process::Command::new("true");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        };
+        let pid = spawn_reaped(&mut cmd).expect("spawn short-lived process");
+        assert!(pid > 0);
+
+        #[cfg(target_os = "linux")]
+        {
+            let proc_path = std::path::PathBuf::from(format!("/proc/{pid}"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while proc_path.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                !proc_path.exists(),
+                "child pid {pid} was not reaped (zombie left in /proc)"
+            );
+        }
     }
 }

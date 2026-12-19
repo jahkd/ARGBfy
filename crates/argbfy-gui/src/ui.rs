@@ -76,12 +76,37 @@ pub struct ArgbfyApp {
     wled_new: String,
     autostart: bool,
     message: Option<(String, bool, Instant)>,
+    egui_ctx: egui::Context,
     raise_rx: Option<Receiver<WindowCommand>>,
     last_refresh: Instant,
     app_icon_tex: Option<egui::TextureHandle>,
     update_state: UpdateState,
     update_check_rx: Option<Receiver<Result<UpdateCheckOutcome, String>>>,
     update_install_rx: Option<Receiver<Result<UpgradeReport, String>>>,
+}
+
+const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const MESSAGE_TTL: Duration = Duration::from_secs(8);
+
+/// Computes the next scheduled repaint delay so an idle window wakes only for
+/// background status refreshes, active toast expiration, or in-flight updates.
+fn next_repaint_delay(
+    since_refresh: Duration,
+    message_age: Option<Duration>,
+    update_in_flight: bool,
+) -> Duration {
+    let mut delay = STATUS_REFRESH_INTERVAL
+        .saturating_sub(since_refresh)
+        .max(Duration::from_millis(100));
+    if update_in_flight {
+        delay = delay.min(Duration::from_millis(250));
+    }
+    if let Some(age) = message_age {
+        if let Some(remaining) = MESSAGE_TTL.checked_sub(age) {
+            delay = delay.min(remaining.max(Duration::from_millis(50)));
+        }
+    }
+    delay
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +189,21 @@ impl ArgbfyApp {
             .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
             .collect();
         let luminosity = status.luminosity;
+        let raise_rx = raise_rx.map(|rx| {
+            let (tx, bridged_rx) = std::sync::mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("argbfy-ipc-wake".into())
+                .spawn(move || {
+                    while let Ok(cmd) = rx.recv() {
+                        if tx.send(cmd).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+            bridged_rx
+        });
         let mut app = Self {
             backend,
             status,
@@ -200,6 +240,7 @@ impl ArgbfyApp {
             wled_new: String::new(),
             autostart: autostart_enabled(),
             message: None,
+            egui_ctx: cc.egui_ctx.clone(),
             raise_rx,
             last_refresh: Instant::now(),
             app_icon_tex: load_app_icon_texture(&cc.egui_ctx),
@@ -1647,9 +1688,11 @@ impl ArgbfyApp {
         self.update_state = UpdateState::Checking;
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_check_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = check_for_updates().map_err(|e| e.to_string());
             let _ = tx.send(res);
+            ctx.request_repaint();
         });
     }
 
@@ -1658,9 +1701,11 @@ impl ArgbfyApp {
         self.update_state = UpdateState::Installing(ver);
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_install_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = install_update(&info).map_err(|e| e.to_string());
             let _ = tx.send(res);
+            ctx.request_repaint();
         });
     }
 
@@ -1936,10 +1981,23 @@ impl eframe::App for ArgbfyApp {
             }
         }
         self.poll_update_channels();
-        if self.last_refresh.elapsed() > Duration::from_secs(3) {
+        if self.last_refresh.elapsed() >= STATUS_REFRESH_INTERVAL {
             self.refresh();
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        let message_age = match &self.message {
+            Some((_, _, at)) if at.elapsed() < MESSAGE_TTL => Some(at.elapsed()),
+            Some(_) => {
+                self.message = None;
+                None
+            }
+            None => None,
+        };
+        let update_in_flight = self.update_check_rx.is_some() || self.update_install_rx.is_some();
+        ctx.request_repaint_after(next_repaint_delay(
+            self.last_refresh.elapsed(),
+            message_age,
+            update_in_flight,
+        ));
 
         self.sidebar(ctx);
         self.header(ctx);
@@ -2122,5 +2180,28 @@ mod tests {
             tab = Tab::About;
         }
         assert_eq!(tab, Tab::About);
+    }
+
+    #[test]
+    fn idle_repaint_waits_for_next_refresh_instead_of_500ms_polling() {
+        let d = next_repaint_delay(Duration::from_millis(50), None, false);
+        assert!(
+            d > Duration::from_secs(2),
+            "expected ~3s idle delay, got {d:?}"
+        );
+        assert!(d <= STATUS_REFRESH_INTERVAL);
+    }
+
+    #[test]
+    fn repaint_speeds_up_for_in_flight_update_or_expiring_toast() {
+        let update_d = next_repaint_delay(Duration::ZERO, None, true);
+        assert_eq!(update_d, Duration::from_millis(250));
+
+        let toast_d = next_repaint_delay(
+            Duration::ZERO,
+            Some(MESSAGE_TTL - Duration::from_millis(400)),
+            false,
+        );
+        assert_eq!(toast_d, Duration::from_millis(400));
     }
 }

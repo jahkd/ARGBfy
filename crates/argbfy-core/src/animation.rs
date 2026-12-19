@@ -2,10 +2,37 @@
 //! dim their built-in animations. The daemon streams these frames in Direct
 //! mode and scales every pixel by the active luminosity.
 
+use std::collections::HashMap;
+
 use crate::color::{Hsv, Rgb};
 
-/// Frame interval for the daemon animation loop (20 FPS).
-pub const FRAME_INTERVAL_MS: u64 = 50;
+/// Frame interval for the daemon animation loop (10 FPS).
+pub const FRAME_INTERVAL_MS: u64 = 100;
+
+/// Tracks the last rendered RGB frame per `(device, zone)` so the daemon skips
+/// redundant USB/transport writes when quantized or dimmed frames are identical.
+#[derive(Debug, Default)]
+pub struct FrameCache {
+    last: HashMap<(usize, usize), Vec<Rgb>>,
+}
+
+impl FrameCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when `frame` differs from the previous frame sent for `(device, zone)`.
+    pub fn has_changed(&self, device: usize, zone: usize, frame: &[Rgb]) -> bool {
+        self.last
+            .get(&(device, zone))
+            .is_none_or(|prev| prev.as_slice() != frame)
+    }
+
+    /// Records `frame` as the last frame sent for `(device, zone)`.
+    pub fn record(&mut self, device: usize, zone: usize, frame: Vec<Rgb>) {
+        self.last.insert((device, zone), frame);
+    }
+}
 
 fn hue(h: f64) -> Rgb {
     Hsv { h, s: 1.0, v: 1.0 }.to_rgb()
@@ -240,5 +267,46 @@ mod tests {
         assert!(sum(&low) < sum(&full));
         let off = scale_colors(&frame, 0, LuminosityCurve::Perceptual);
         assert!(off.iter().all(|c| *c == Rgb::BLACK));
+    }
+
+    #[test]
+    fn frame_interval_is_ten_fps() {
+        assert_eq!(FRAME_INTERVAL_MS, 100);
+    }
+
+    #[test]
+    fn frame_cache_skips_unchanged_and_tracks_zones_independently() {
+        let mut cache = FrameCache::new();
+        let frame_a = vec![
+            Rgb {
+                r: 10,
+                g: 20,
+                b: 30
+            };
+            4
+        ];
+        let frame_b = vec![
+            Rgb {
+                r: 10,
+                g: 21,
+                b: 30
+            };
+            4
+        ];
+
+        assert!(cache.has_changed(0, 1, &frame_a));
+        cache.record(0, 1, frame_a.clone());
+
+        // Identical frame on the same (device, zone) is skipped.
+        assert!(!cache.has_changed(0, 1, &frame_a));
+
+        // Other zones or devices are tracked independently.
+        assert!(cache.has_changed(0, 2, &frame_a));
+        assert!(cache.has_changed(1, 1, &frame_a));
+
+        // Any RGB change invalidates the cache entry.
+        assert!(cache.has_changed(0, 1, &frame_b));
+        cache.record(0, 1, frame_b.clone());
+        assert!(!cache.has_changed(0, 1, &frame_b));
     }
 }
