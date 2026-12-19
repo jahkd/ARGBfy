@@ -1,89 +1,101 @@
 # ARGBfy
 
-Standalone, zero-OpenRGB-dependency **Rust RGB/ARGB hardware controller** with multi-vendor USB HID & network drivers, first-class perceptual luminosity control, 19 built-in profiles, zone persistence, and a local Unix socket daemon.
+Standalone, open-source multi-vendor RGB/ARGB hardware controller for Linux with perceptual luminosity control, 19 built-in lighting profiles, a Unix-socket daemon, a native desktop GUI, and a GNOME top-bar tray icon.
 
-## Features
+## About
 
-- **Completely independent from OpenRGB** — talks directly to USB HID (`hidraw`) and WLED HTTP controllers in pure Rust.
-- **Multi-vendor driver registry** with strict HID usage-page filtering (e.g. ASUS `0b05:19af` narrowed to usage page `0xFF72` / usage `0x00A1` so auxiliary interfaces never hang):
-  - **ASUS Aura USB** (`0x0B05`) — Mainboard Gen1/Gen2 (`0x18F3`, `0x1939`, `0x19AF`, `0x1AA6`, `0x1BED`) & Addressable controllers (`0x1867`, `0x1872`, `0x18A3`, `0x18A5`)
-  - **Corsair** (`0x1B1C`) — Lighting Node Pro/Core & Commander Pro/Core XT (`0x0C0B`, `0x0C10`, `0x0C1A`, `0x0C22`, `0x0C32`)
-  - **NZXT** (`0x1E71`) — Hue 2, Smart Device V2, RGB & Fan Controller (`0x2001`, `0x2006`, `0x2009`, `0x200B`, `0x200D`, `0x2011`)
-  - **MSI Mystic Light USB** (`0x1462` / `0x0DB0`) — 185-byte HID feature-report mainboards
-  - **Gigabyte RGB Fusion 2.0 USB** (`0x048D`) — IT8297 (`0x8297`) & IT5702 (`0x5702`)
-  - **Lian Li Uni Hub** (`0x0CF2`) — SL / AL / SL-Infinity / SLv2 / ALv2 / Strimer (`0xA100`–`0xA105`)
-  - **Cooler Master ARGB** (`0x2516`) — ARGB Gen2 / Small / Mini (`0x0129`, `0x0149`, `0x0173`)
-  - **Razer Chroma** (`0x1532`) — Chroma Addressable RGB Controller (`0x0F1F`, 90-byte report + XOR CRC)
-  - **WLED Network** — ESP8266/ESP32 Wi-Fi ARGB strips via HTTP JSON API (`/json/info`, `/json/state`)
-- **First-class luminosity control (0–100%)** — gamma-aware perceptual scaling (`gamma = 2.2`, with `--linear` option) plus native hardware brightness when supported.
-- **19 built-in profiles** saved as clean JSON in `~/.config/argbfy/profiles/`:
-  - **Utility:** `Dark Zero`, `warm-white`, `cool-cyan`, `night-red`
-  - **Gradients:** `aurora`, `cyberpunk`, `dracula`, `lava`, `matrix`, `nord`, `ocean`, `sunset`, `synthwave`, `vaporwave`
-  - **Hardware Animated:** `motherboard-default`, `rainbow`, `spectrum-cycle`, `breathing-blue`, `gentle-transition`
-- **Local daemon (`argbfy daemon`)** — holds HID handles on `$XDG_RUNTIME_DIR/argbfy.sock` so CLI invocations never contend for `/dev/hidraw*`, with automatic fallback to direct HID access when the daemon isn't running.
+- **Author:** Jahanzaib Durrani (<me@jahanzaibdurrani.com>)
+- **Repository:** <https://github.com/jahkd/ARGBfy>
+- **License:** MIT
+- **Privacy & Offline-first:** 100% local embedded UI assets (icons & fonts). ARGBfy never phones home on startup; GitHub Releases is contacted **only** when you explicitly click **Check for Updates** in the GUI or run \`argbfy upgrade\` on the CLI.
 
-## Quick Start
+## Architecture Overview
 
-```bash
-# Build & install
-cargo build --release
-install -Dm755 target/release/argbfy ~/.local/bin/argbfy
+ARGBfy is a Rust Cargo workspace with three crates:
 
-# (Optional) Install udev rules for non-root HID access
-argbfy udev | sudo tee /etc/udev/rules.d/60-argbfy.rules >/dev/null
-sudo udevadm control --reload-rules && sudo udevadm trigger
+| Crate | Binary / Role |
+|---|---|
+| \`crates/argbfy-core\` | Core color math (perceptual gamma 2.2 & linear luminosity), 9 vendor drivers, mock HID transport, profile engine, TOML config, Unix-socket IPC types, and on-demand GitHub Releases updater. |
+| \`crates/argbfy-cli\` | \`argbfy\` CLI and local Unix-socket daemon (\`/run/user/$UID/argbfy.sock\`) that holds HID handles cleanly across CLI/GUI/tray calls. |
+| \`crates/argbfy-gui\` | \`argbfy-gui\` native \`eframe\`/\`egui\` desktop studio (Lighting Studio, Profiles, Devices & Zones, Settings & System, About ARGBfy) + \`ksni\` GNOME StatusNotifier tray icon (\`--minimized\`). |
 
-# Detect hardware
-argbfy list
-argbfy info 0
+## Supported Controllers
 
-# Resize ARGB headers (persisted to ~/.config/argbfy/config.toml)
-argbfy zone resize 0 1 120
-argbfy zone resize 0 2 120
-argbfy zone resize 0 3 120
+| Vendor | Driver ID | Protocol | Notes |
+|---|---|---|---|
+| **ASUS** | \`asus-aura-usb\` | Aura USB HID (0xEC 65-byte reports) | Gen1/Gen2 Mainboards (\`0b05:19af\`, \`18f3\`, \`1939\`, \`1aa6\`, \`1bed\`) & Addressable Controllers (\`1867\`, \`1872\`, \`18a3\`, \`18a5\`). Filters strictly to usage page \`0xFF72\` / usage \`0x00A1\`. |
+| **Corsair** | \`corsair-lighting\` | Corsair 64-byte HID planar RGB | Lighting Node Pro, Commander Pro, Lighting Node Core. |
+| **NZXT** | \`nzxt-hue2\` | NZXT Hue 2 64-byte GRB HID | Hue 2, Smart Device V2, RGB & Fan Controller. |
+| **MSI** | \`msi-mystic-light\` | Mystic Light 185-byte HID feature reports | Mystic Light USB mainboard controllers. |
+| **Gigabyte** | \`gigabyte-rgb-fusion2\` | IT8297 64-byte HID feature reports | RGB Fusion 2.0 mainboards (D_LED1/D_LED2 + fixed zones). |
+| **Lian Li** | \`lianli-uni-hub\` | Uni Hub 64-byte RBG HID reports | Uni Fan SL/AL/SL-INF controllers. |
+| **Cooler Master** | \`coolermaster-argb\` | Cooler Master 65-byte HID reports | ARGB Gen1/Gen2 controllers. |
+| **Razer** | \`razer-chroma\` | Razer 90-byte HID feature reports + XOR CRC | Chroma Addressable RGB Controller. |
+| **WLED** | \`wled-http\` | WLED JSON HTTP API | Networked ESP8266/ESP32 WLED strips (\`--wled <host>\` or \`config.toml\`). |
 
-# Initialize all 19 built-in profile JSON files
-argbfy profile init
+## Quick Start & Installation
 
-# Apply profiles & control luminosity
-argbfy apply cyberpunk --luminosity 40
-argbfy lum warm-white 60 --save warm-white-dim
-argbfy color "#00D4FF" --luminosity 50
-argbfy apply "Dark Zero"
+### Build from Source
 
-# Optional user systemd service for the daemon
-argbfy systemd > ~/.config/systemd/user/argbfy.service
-systemctl --user daemon-reload && systemctl --user enable --now argbfy.service
-```
+\`\`\`bash
+# Ubuntu / Debian build dependencies
+sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
 
-## License
-
-MIT
-
-## Desktop GUI & GNOME top-bar status icon
-
-`argbfy-gui` adds a full desktop lighting utility plus a monochrome status icon in the Ubuntu GNOME top bar (StatusNotifierItem via Ubuntu's built-in AppIndicator support, on Wayland and X11).
-
-- `argbfy-gui --minimized` runs only the lightweight tray loop (no window, no GPU usage) and is started at login by `~/.config/autostart/argbfy-gui.desktop`.
-- `argbfy-gui` / `argbfy-gui --window` opens the desktop window (single instance: launching again raises the existing window) and makes sure the tray icon is running. Closing the window leaves the tray icon in the top bar.
-
-Tray menu: **Open ARGBfy**, active profile / luminosity status, **Quick Profiles** (Dark Zero and motherboard-default first, then all built-in and custom profiles, with the active one checked), **Luminosity** (100%, 75%, 50%, 25%, 10%, 0% (Off)), **Lights Off (Dark Zero)**, **Reload Controllers**, **Quit**.
-
-Desktop window tabs:
-
-1. **Lighting Studio** — target all controllers, one controller, or one zone/header; Solid Color (RGB/HSV picker, hex input, quick swatches); Custom Gradient builder (2–6 stops, reorder, live preview bar, save as profile); Hardware Effects populated from the controller's real modes with an optional mode color (apply or save as profile).
-2. **Profiles** — swatch grid of built-in and custom profiles with category filters (All / Utility / Gradients / Hardware Animated / Custom), Apply at the current luminosity, Set as Startup Profile, and Delete for custom profiles.
-3. **Devices & Zones** — controller details (vendor, model, VID:PID, driver, firmware, HID path, total LEDs) and per-zone LED count resizing within each zone's min/max, with Apply & Save, plus Refresh / Rescan.
-4. **Settings & System** — default luminosity and curve, startup profile (saved to `config.toml` and `argbfy.service`), WLED network endpoints, autostart-minimized-to-tray toggle, daemon status and udev rules viewer.
-
-The sidebar shows a live connection badge (daemon vs direct HID), the controller count and the active profile. The header has a global luminosity slider (0–100%), a Perceptual gamma 2.2 / Linear toggle, and a Lights Off button. The GUI talks to the `argbfy` daemon over `$XDG_RUNTIME_DIR/argbfy.sock` and falls back to direct HID access if the daemon is not running.
-
-### Install desktop integration
-
-```bash
-cargo build --release
+cargo build --release --workspace
 install -Dm755 target/release/argbfy ~/.local/bin/argbfy
 install -Dm755 target/release/argbfy-gui ~/.local/bin/argbfy-gui
-./scripts/install-desktop.sh   # icons, app launcher, login autostart
-argbfy-gui --minimized &
-```
+\`\`\`
+
+### Linux udev Rules (No Root Required)
+
+\`\`\`bash
+argbfy udev | sudo tee /etc/udev/rules.d/60-argbfy.rules >/dev/null
+sudo udevadm control --reload-rules && sudo udevadm trigger
+\`\`\`
+
+### Systemd User Service (Daemon)
+
+\`\`\`bash
+mkdir -p ~/.config/systemd/user
+argbfy systemd > ~/.config/systemd/user/argbfy.service
+systemctl --user daemon-reload
+systemctl --user enable --now argbfy.service
+\`\`\`
+
+## CLI Usage
+
+\`\`\`bash
+argbfy list                               # Detect connected controllers
+argbfy info 0                             # Show zones, modes, firmware
+argbfy color "#00D4FF" -l 40              # Solid color at 40% perceptual luminosity
+argbfy apply cyberpunk -l 50              # Apply built-in/saved profile at 50%
+argbfy apply "Dark Zero"                  # Turn LEDs off (preserves active luminosity)
+argbfy mode Rainbow                       # Switch to native hardware Rainbow mode
+argbfy zone resize 0 1 60                 # Resize ARGB Header 1 to 60 LEDs (saved to config.toml)
+argbfy version                            # Print version, git commit, and build date
+argbfy upgrade --check                    # Check GitHub Releases without installing
+argbfy upgrade                            # Interactive confirm-before-upgrade
+\`\`\`
+
+## Desktop GUI & Tray
+
+- \`argbfy-gui\` — Opens the desktop utility window (single-instance) and ensures the top-bar tray icon is running.
+- \`argbfy-gui --minimized\` — Runs only the lightweight top-bar tray icon (ideal for login autostart).
+- **About ARGBfy tab** — Displays embedded version, git commit, build date, supported controller families, and an on-demand **Check for Updates** button with an explicit confirmation prompt before downloading or replacing binaries.
+
+## Upgrading
+
+- **In-app:** Open **About ARGBfy** -> **Check for Updates** -> review the version and release notes -> click **Install & Upgrade**.
+- **CLI:** Run \`argbfy upgrade\`. Archives are verified against \`SHA256SUMS\` when attached (failing closed on mismatch), atomically installed into \`~/.local/bin/\`, and \`argbfy.service\` is restarted automatically.
+
+## Troubleshooting
+
+- **Permission denied on \`/dev/hidraw*\`:** Install the udev rules above and unplug/replug or run \`sudo udevadm trigger\`.
+- **Luminosity slider has no effect on Rainbow / motherboard-default:** Native hardware-animated modes on ASUS Aura (and similar boards) run in controller firmware without a hardware brightness register. Switch to any Direct Solid or Gradient profile for full 0–100% perceptual dimming.
+- **Daemon not responding:** Check \`systemctl --user status argbfy.service\` or pass \`--direct\` to bypass the daemon.
+
+## Documentation
+
+- [Adding New Controllers](docs/ADDING_CONTROLLERS.md)
+- [Development & Architecture Guide](docs/DEVELOPMENT.md)
+- [Contributor & AI Agent Conventions](AGENTS.md)
