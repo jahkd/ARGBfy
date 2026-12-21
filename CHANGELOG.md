@@ -14,7 +14,7 @@ The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - CI cancels an older run when a newer push arrives on the same branch or pull request.
 
 ### Notes
-- The `v1.2.0` tag has no published release, because its release build failed. Version 1.2.1 contains all changes of 1.2.0.
+- Version 1.2.0 has no release, because its release build failed. We removed the `v1.2.0` tag. Version 1.2.1 contains all changes of 1.2.0.
 
 ## [1.2.0] - 2026-12-21
 
