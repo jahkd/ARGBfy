@@ -1,44 +1,52 @@
-# Adding Controllers
+# Add a Controller
 
-How to add a USB HID or network RGB/ARGB controller to `argbfy-core`.
+This guide tells you how to add a USB HID controller to `argbfy-core`.
 
 ## 1. Identify the Protocol
 
-Before writing code, identify:
-- **USB VID:PID** and **HID interface / usage_page / usage** (via `lsusb -v` or `hidraw` descriptor inspection). On multi-interface devices like ASUS `0b05:19af`, always match `usage_page` + `usage` so unrelated interfaces are ignored.
-- **Report type & length:** Output report (`handle.write`) vs Feature report (`handle.send_feature_report`), report ID byte `pkt[0]`, and fixed packet length (typically 64, 65, 90, or 185 bytes).
-- **Color byte order:** RGB, GRB (common on WS2812B/NZXT/Gigabyte), BGR (IT8297 static), or RBG (Lian Li).
-- **Direct vs Hardware modes:** Direct mode streams per-LED RGB buffers (chunked per packet with an apply/commit bit on the final packet). Hardware modes execute firmware animations.
+Find this data before you write code:
 
-## 2. Implement `HidDriverPlugin` and `RgbController`
+- **USB VID:PID, interface, usage page, and usage.** Use `lsusb -v` or read the hidraw report descriptor. If the device has more than one interface (for example ASUS `0b05:19af`), match `usage_page` and `usage`. Do not open the other interfaces.
+- **Report type and length.** Find whether the device uses output reports (`handle.write`) or feature reports (`handle.send_feature_report`). Find the report ID in `pkt[0]` and the packet length (usually 64, 65, 90, or 185 bytes).
+- **Color byte order.** Examples: RGB, GRB (WS2812B, NZXT, Gigabyte), BGR, RBG (Lian Li).
+- **Direct mode and hardware modes.** Direct mode sends one color for each LED. Hardware modes run animations in the firmware.
+- **Identification.** Find a read-only query that identifies the device. Your driver must not write to the device until this query gives a valid reply.
+
+Use a public reference, for example the OpenRGB source (`Controllers/` on gitlab.com/CalcProgrammer1/OpenRGB) or the liquidctl documentation. Put the reference in a doc comment at the top of the driver file.
+
+## 2. Write the Driver
 
 Create `crates/argbfy-core/src/drivers/<vendor>.rs`:
 
-1. Define `SUPPORTED: &[SupportedDevice]` with vendor name, model name, `vendor_id`, and `product_id`.
+1. Define `SUPPORTED: &[SupportedDevice]` with the vendor, model, `vendor_id`, and `product_id`.
 2. Implement `HidDriverPlugin`:
-   - `descriptor()` returns a `DriverDescriptor` (automatically used by `argbfy drivers`, `argbfy udev`, and the GUI About tab).
-   - `matches(dev: &HidDeviceInfo)` filters by VID/PID and, when needed, `usage_page`/`usage` or `interface_number`.
-   - `open(dev, transport)` opens `transport.open_path(&dev.path)?` and returns `Box<dyn RgbController>`.
+   - `descriptor()` returns a `DriverDescriptor`. `argbfy drivers`, `argbfy udev`, and the About tab use it.
+   - `matches(dev)` filters by VID:PID. If necessary, it also filters by `usage_page`, `usage`, or `interface_number`.
+   - `open(dev, transport)` calls `transport.open_path(&dev.path)`, identifies the device, and returns `Box<dyn RgbController>`.
 3. Implement `RgbController`:
-   - `info()`, `zones()`, `modes()`, `active_mode()`, `resize_zone()`.
-   - `set_mode(mode_idx, color, brightness_pct)`: set `ModeCapabilities` (`mode_specific_color`, `hardware_brightness`) so the CLI/GUI warn users when a hardware-animated mode cannot be dimmed.
-   - `set_zone_leds(zone_idx, colors)`: guard `colors.is_empty()`, switch to Direct mode when leaving a hardware effect, chunk LEDs across packets (including the >255 LED offset overflow where applicable), and send the apply/commit packet.
+   - `info()`, `zones()`, `modes()`, `active_mode()`, and `resize_zone()`.
+   - `set_mode(mode_idx, color, brightness_pct)`. Set `ModeCapabilities` correctly. The daemon uses `hardware_brightness` and `mode_specific_color` to decide when to dim a mode in software.
+   - `set_zone_leds(zone_idx, colors)`. Return early when `colors` is empty. Switch to Direct mode when a hardware mode is active. Split the LEDs into packets. Set the apply bit on the last packet.
+4. Before a request-reply query, discard old input reports (see `drain_input` in `asus_aura.rs`).
 
 ## 3. Register the Driver
 
 In `crates/argbfy-core/src/drivers/mod.rs`:
-- Export `pub mod <vendor>;`
-- Add `Box::new(<vendor>::<Vendor>Driver)` inside `DriverRegistry::new()`.
 
-This automatically registers the controller for detection, `argbfy drivers`, and `argbfy udev` rule generation.
+1. Add `pub mod <vendor>;`.
+2. Add `Box::new(<vendor>::<Vendor>Driver)` to `DriverRegistry::new()`.
 
-## 4. Write Mock Transport Tests
+Detection, `argbfy drivers`, `argbfy udev`, and the hotplug watcher then use the driver. You do not have to change other files.
 
-Use `crate::transport::MockHidHandle` to verify exact wire bytes without hardware:
-- Interface filtering (`matches()` accepts the RGB interface and rejects auxiliary interfaces).
-- Multi-zone `set_all_leds` / `set_zone_leds` channel addressing and apply bits.
-- Chunking across packet boundaries (e.g., >20 LEDs and >255 LEDs).
-- Transition from a hardware mode back to Direct mode.
-- Empty `colors` slice guard and out-of-range zone error handling.
+## 4. Write Tests
 
-Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+Use `crate::transport::MockHidHandle` to check the exact packet bytes without hardware. Test these items:
+
+- `matches()` accepts the RGB interface and rejects the other interfaces.
+- `open()` returns an error when the identification reply is wrong or missing. It sends no write before the check passes.
+- `set_all_leds` and `set_zone_leds` use the correct channel numbers and apply bits.
+- LEDs split correctly across packet boundaries (for example more than 20 LEDs and more than 255 LEDs).
+- The driver goes back to Direct mode after a hardware mode.
+- An empty color slice and a zone index out of range do not cause a panic.
+
+Then run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.

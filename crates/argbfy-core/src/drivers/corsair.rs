@@ -1,4 +1,12 @@
-//! Corsair Lighting Node Pro / Core & Commander Pro / Core USB HID driver.
+//! Corsair Lighting Node Pro / Core, Commander Pro, LS100, LT100, 1000D, and
+//! SPEC-OMEGA USB HID driver.
+//!
+//! Reference: OpenRGB `Controllers/CorsairLightingNodeController/`
+//! (https://gitlab.com/CalcProgrammer1/OpenRGB).
+//!
+//! Hydro Platinum, Pro XT, and Elite RGB coolers use a different protocol.
+//! See `corsair_hydro_platinum.rs`. Commander Core and Commander Core XT also
+//! use a different protocol. This driver does not claim them.
 
 use crate::color::Rgb;
 use crate::controller::{
@@ -31,39 +39,9 @@ const SUPPORTED: &[SupportedDevice] = &[
     },
     SupportedDevice {
         vendor: "Corsair",
-        model: "Hydro H115i Platinum",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C17,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H100i Platinum",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C18,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H100i Platinum SE",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C19,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
         model: "Lighting Node Core",
         vendor_id: CORSAIR_VID,
         product_id: 0x0C1A,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core (0x0C1C)",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C1C,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core (0x0C1D)",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C1D,
     },
     SupportedDevice {
         vendor: "Corsair",
@@ -73,99 +51,9 @@ const SUPPORTED: &[SupportedDevice] = &[
     },
     SupportedDevice {
         vendor: "Corsair",
-        model: "Hydro H100i Pro XT",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C20,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H115i Pro XT",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C21,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H150i Pro XT",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C22,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
         model: "iCUE LT100 Smart Lighting Towers",
         vendor_id: CORSAIR_VID,
         product_id: 0x0C23,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H60i Pro XT",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C29,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core XT",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C2A,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H100i Pro XT v2",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C2D,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core (0x0C32)",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C32,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H100i Elite",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C35,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H115i Elite",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C36,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H150i Elite",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C37,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core (0x0C3C)",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C3C,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core (0x0C3D)",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C3D,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Commander Core (0x0C3E)",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C3E,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H100i Elite White",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C40,
-    },
-    SupportedDevice {
-        vendor: "Corsair",
-        model: "Hydro H150i Elite White",
-        vendor_id: CORSAIR_VID,
-        product_id: 0x0C41,
     },
     SupportedDevice {
         vendor: "Corsair",

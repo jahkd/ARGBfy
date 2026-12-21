@@ -189,6 +189,10 @@ impl DeviceInfo {
                 "{:04x}:{:04x}:{}",
                 self.vendor_id, self.product_id, self.serial
             )
+        } else if is_unstable_node(&self.location) {
+            // /dev/hidrawN numbering changes between boots; without a serial
+            // the VID:PID is the most stable key available.
+            format!("{:04x}:{:04x}", self.vendor_id, self.product_id)
         } else {
             format!(
                 "{:04x}:{:04x}:{}",
@@ -196,6 +200,10 @@ impl DeviceInfo {
             )
         }
     }
+}
+
+fn is_unstable_node(location: &str) -> bool {
+    location.starts_with("/dev/hidraw") || location.starts_with("/dev/usb/hiddev")
 }
 
 /// Snapshot of a controller's full state for serialization and CLI display.

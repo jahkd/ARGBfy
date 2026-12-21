@@ -1,36 +1,44 @@
 # Contributing to ARGBfy
 
-Bug fixes, controller drivers, packaging changes, and documentation updates are accepted as pull requests.
+You can send pull requests for bug fixes, controller drivers, packages, and documentation.
 
-## Development Setup
+Read [AGENTS.md](AGENTS.md) before you start. It contains the rules for code, text, hardware safety, and releases.
 
-1. Install the stable Rust toolchain (`rustup`, `cargo`, `rustfmt`, `clippy`).
-2. On Ubuntu/Debian Linux, install build dependencies:
+## Set Up the Development Environment
+
+1. Install the stable Rust toolchain with `rustup`. Include `rustfmt` and `clippy`.
+2. On Debian or Ubuntu, install the build dependencies:
    ```bash
-   sudo apt-get install -y libudev-dev libhidapi-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
+   sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
    ```
-3. On Windows, install the stable MSVC Rust toolchain and Visual Studio Build Tools. To cross-check ARM64: `rustup target add aarch64-pc-windows-msvc`.
-4. Clone the repository. **Note:** ARGBfy uses Git's **SHA-256** object format (requires Git >= 2.36).
+3. On Fedora, install the same libraries:
+   ```bash
+   sudo dnf install -y systemd-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel gtk3-devel
+   ```
+4. On Windows, install the stable MSVC toolchain and the Visual Studio Build Tools.
+5. Clone the repository with Git 2.36 or later. The repository uses the SHA-256 object format.
 
-## Quality Checks
+## Check Your Change
 
-Before opening a pull request, run:
+Run these commands before you open a pull request. All must pass with zero warnings:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 -I scripts/ste-lint.py --disable synonym-rotation README.md docs/*.md
 ```
 
-## Conventions
+## Rules in Short
 
-- **GPG-Signed Commits:** All commits merged to `main` must be GPG-signed (`git commit -S`).
-- **Local Assets Only:** Keep all UI assets embedded locally under `assets/`. Never add external font or CDN fetches.
-- **Plain ASCII UI Text:** Keep GUI and tray labels plain ASCII to avoid missing-glyph boxes across Linux font configurations.
-- **Mock Hardware Tests:** Every HID driver change should include unit/integration tests using `MockHidHandle`.
+- Sign commits on `main` with GPG (`git commit -S`).
+- Keep icons and fonts in `assets/`. Do not load remote assets.
+- Use plain ASCII in GUI and tray labels.
+- Add `MockHidHandle` tests for each HID driver change. Assert the exact packet bytes.
+- Write text in ASD-STE100 Simplified Technical English.
 
-## Further Reading
+## More Information
 
-- [Adding Controllers](docs/ADDING_CONTROLLERS.md)
-- [Development & Architecture Guide](docs/DEVELOPMENT.md)
+- [Add a Controller](docs/ADDING_CONTROLLERS.md)
+- [Development and Architecture](docs/DEVELOPMENT.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

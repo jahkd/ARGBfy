@@ -90,6 +90,15 @@ pub fn is_renderable(mode: &str) -> bool {
             | "pulse"
             | "color pulse"
             | "color shift"
+            | "comet"
+            | "candle"
+            | "candle flicker"
+            | "twinkle"
+            | "starfield"
+            | "heartbeat"
+            | "police"
+            | "fire"
+            | "strobe"
     )
 }
 
@@ -208,6 +217,83 @@ pub fn render_frame(mode: &str, count: usize, time_s: f64, color: Option<Rgb>) -
                         dim(base, 1.0 - d)
                     }
                 }
+                "comet" => {
+                    // Bright head with an exponentially fading tail.
+                    let head = (t * 0.5).fract();
+                    let d = (head - p).rem_euclid(1.0);
+                    dim(base, (-d * 12.0).exp())
+                }
+                "candle" | "candle flicker" => {
+                    // Warm flame whose level wobbles slowly with small per-LED jitter.
+                    let flame = color.unwrap_or(Rgb {
+                        r: 0xFF,
+                        g: 0x93,
+                        b: 0x29,
+                    });
+                    let slow = (t * 4.0) as u64;
+                    let frac = (t * 4.0).fract();
+                    let a = noise(slow, 3);
+                    let b = noise(slow + 1, 3);
+                    let global = a + (b - a) * frac;
+                    let jitter = noise(i as u64 + 11, (t * 10.0) as u64);
+                    dim(flame, 0.55 + 0.35 * global + 0.1 * jitter)
+                }
+                "twinkle" | "starfield" => {
+                    // Each LED twinkles on its own phase over a dim background.
+                    let period = 2.0 + 2.0 * noise(i as u64 + 101, 17);
+                    let offset = noise(i as u64 + 202, 29) * period;
+                    let phase = ((t + offset) / period).fract();
+                    let spark = (1.0 - (phase * 2.0 - 1.0).abs()).powi(3);
+                    let star = color.unwrap_or(Rgb {
+                        r: 0xFF,
+                        g: 0xF4,
+                        b: 0xE0,
+                    });
+                    dim(star, 0.05 + 0.95 * spark)
+                }
+                "heartbeat" => {
+                    // Lub-dub double pulse once per ~1.2 s.
+                    let c = color.unwrap_or(Rgb { r: 255, g: 0, b: 0 });
+                    let phase = (t / 1.2).fract();
+                    let beat = |center: f64, width: f64| {
+                        let x = (phase - center) / width;
+                        (-x * x).exp()
+                    };
+                    let level = beat(0.08, 0.05).max(0.7 * beat(0.28, 0.05));
+                    dim(c, 0.05 + 0.95 * level)
+                }
+                "police" => {
+                    // Red and blue halves alternating with a double flash.
+                    let slot = (t * 8.0) as u64 % 8;
+                    let left = p < 0.5;
+                    let red_on = matches!(slot, 0 | 2);
+                    let blue_on = matches!(slot, 4 | 6);
+                    if left && red_on {
+                        Rgb { r: 255, g: 0, b: 0 }
+                    } else if !left && blue_on {
+                        Rgb { r: 0, g: 0, b: 255 }
+                    } else {
+                        Rgb::BLACK
+                    }
+                }
+                "fire" => {
+                    // Flickering red-orange-yellow heat per LED.
+                    let bucket = (t * 12.0) as u64;
+                    let heat = 0.35 + 0.65 * noise(i as u64 + 5, bucket);
+                    let g = (heat * heat * 180.0).round() as u8;
+                    dim(Rgb { r: 255, g, b: 0 }, heat)
+                }
+                "strobe" => {
+                    if (t * 10.0).fract() < 0.2 {
+                        color.unwrap_or(Rgb {
+                            r: 255,
+                            g: 255,
+                            b: 255,
+                        })
+                    } else {
+                        Rgb::BLACK
+                    }
+                }
                 _ => hue(p * 360.0 - t * 90.0),
             }
         })
@@ -267,6 +353,78 @@ mod tests {
         assert!(sum(&low) < sum(&full));
         let off = scale_colors(&frame, 0, LuminosityCurve::Perceptual);
         assert!(off.iter().all(|c| *c == Rgb::BLACK));
+    }
+
+    const SOFTWARE_MODES: [&str; 9] = [
+        "Comet",
+        "Candle",
+        "Candle Flicker",
+        "Twinkle",
+        "Starfield",
+        "Heartbeat",
+        "Police",
+        "Fire",
+        "Strobe",
+    ];
+
+    #[test]
+    fn software_modes_are_renderable_sized_and_safe_for_tiny_zones() {
+        for m in SOFTWARE_MODES {
+            assert!(is_renderable(m), "{m}");
+            assert!(render_frame(m, 0, 1.0, None).is_empty(), "{m}");
+            assert_eq!(render_frame(m, 1, 1.0, None).len(), 1, "{m}");
+            assert_eq!(render_frame(m, 37, 2.5, None).len(), 37, "{m}");
+            let colored = render_frame(
+                m,
+                8,
+                0.4,
+                Some(Rgb {
+                    r: 9,
+                    g: 200,
+                    b: 50,
+                }),
+            );
+            assert_eq!(colored.len(), 8, "{m}");
+            // Negative or huge times never panic.
+            assert_eq!(render_frame(m, 4, -3.0, None).len(), 4, "{m}");
+            assert_eq!(render_frame(m, 4, 1.0e7, None).len(), 4, "{m}");
+        }
+    }
+
+    #[test]
+    fn software_modes_are_deterministic_and_animate() {
+        for m in SOFTWARE_MODES {
+            let a = render_frame(m, 24, 1.37, None);
+            let b = render_frame(m, 24, 1.37, None);
+            assert_eq!(a, b, "{m} must be deterministic");
+            let changed = [0.05, 0.13, 0.31, 0.77, 1.9]
+                .iter()
+                .any(|dt| render_frame(m, 24, 1.37 + dt, None) != a);
+            assert!(changed, "{m} should animate");
+        }
+    }
+
+    #[test]
+    fn police_alternates_red_and_blue_halves() {
+        let red = render_frame("Police", 10, 0.0, None);
+        assert_eq!(red[0], Rgb { r: 255, g: 0, b: 0 });
+        assert_eq!(red[9], Rgb::BLACK);
+        let blue = render_frame("Police", 10, 0.5, None);
+        assert_eq!(blue[0], Rgb::BLACK);
+        assert_eq!(blue[9], Rgb { r: 0, g: 0, b: 255 });
+    }
+
+    #[test]
+    fn comet_head_is_brightest() {
+        let c = Rgb {
+            r: 0,
+            g: 200,
+            b: 255,
+        };
+        let f = render_frame("Comet", 20, 0.0, Some(c));
+        assert_eq!(f[0], c);
+        let lum = |x: &Rgb| u32::from(x.r) + u32::from(x.g) + u32::from(x.b);
+        assert!(f.iter().all(|x| lum(x) <= lum(&c)));
     }
 
     #[test]

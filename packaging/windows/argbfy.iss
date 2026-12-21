@@ -27,17 +27,24 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
+; AppArch is the release asset token: x86_64, aarch64 or i686.
+; x64compatible also allows Windows 11 on Arm with x64 emulation.
+; x86compatible allows every Windows edition. A 32-bit build installs in 32-bit mode.
 #if AppArch == "aarch64"
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
-#else
+#elif AppArch == "i686"
+ArchitecturesAllowed=x86compatible
+#elif AppArch == "x86_64"
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#else
+  #error Unsupported AppArch. Use x86_64, aarch64 or i686.
 #endif
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-Name: "autostart"; Description: "Launch ARGBfy at Windows startup"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "autostart"; Description: "Start the ARGBfy daemon at login and apply the startup profile"; GroupDescription: "Startup:"; Flags: unchecked
 Name: "addtopath"; Description: "Add ARGBfy CLI (argbfy.exe) to user PATH"; GroupDescription: "CLI:"; Flags: checkedonce
 
 [Files]

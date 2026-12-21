@@ -46,6 +46,50 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
+  # 32-bit ARM (Raspberry Pi OS armhf, Debian/Ubuntu armhf, Fedora armv7hl).
+  # GitHub arm64 runners cannot run AArch32 code, so this job cross-compiles on x86_64
+  # against armhf multiarch libraries and runs the tests under qemu-user.
+  linux-armv7:
+    name: CI (linux-armv7)
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: armv7-unknown-linux-gnueabihf
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
+      PKG_CONFIG_ALLOW_CROSS: "1"
+      PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
+      PKG_CONFIG_SYSROOT_DIR: /
+    steps:
+      - name: Checkout SHA-256 repository
+        run: |
+          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}"
+      - name: Install armhf cross toolchain and libraries
+        run: |
+          set -eux
+          # Limit the default Ubuntu mirrors to amd64 and add ports.ubuntu.com for armhf.
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          . /etc/os-release
+          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: armhf\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/ubuntu-ports-armhf.sources
+          sudo dpkg --add-architecture armhf
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross pkg-config qemu-user \
+            libudev-dev:armhf libx11-dev:armhf libxkbcommon-dev:armhf libwayland-dev:armhf
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+          components: clippy
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --target "$TARGET" -- -D warnings
+      - name: Run tests under qemu-arm
+        run: cargo test --workspace --target "$TARGET"
+      - name: Build release binaries
+        run: cargo build --release --workspace --target "$TARGET"
+
   windows:
     strategy:
       fail-fast: false
@@ -57,6 +101,10 @@ jobs:
           - name: windows-aarch64
             target: aarch64-pc-windows-msvc
             run_tests: false
+          # 32-bit x86 runs natively on x64 Windows (WOW64), so the tests run too.
+          - name: windows-i686
+            target: i686-pc-windows-msvc
+            run_tests: true
     name: CI (${{ matrix.name }})
     runs-on: windows-latest
     steps:

@@ -77,9 +77,15 @@ enum DirectLast {
     },
 }
 
+const EMPTY_REDETECT: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub struct Backend {
     socket: PathBuf,
     direct: Option<Vec<Box<dyn RgbController>>>,
+    /// When direct detection last found nothing. An empty result is detected
+    /// again after `EMPTY_REDETECT`, not on each 3 s refresh (detection can
+    /// take seconds with network endpoints and runs on the UI thread).
+    direct_empty_at: Option<std::time::Instant>,
     direct_active: Option<String>,
     direct_luminosity: u8,
     direct_last: Option<DirectLast>,
@@ -100,6 +106,7 @@ impl Backend {
             direct_active: None,
             direct_luminosity: cfg.default_luminosity.min(100),
             direct_last: None,
+            direct_empty_at: None,
         }
     }
 
@@ -123,11 +130,21 @@ impl Backend {
     }
 
     fn direct_controllers(&mut self) -> &mut Vec<Box<dyn RgbController>> {
+        // An empty result (e.g. udev ACL not applied yet right after login) is
+        // not cached, so the next refresh detects again.
+        if self.direct.as_ref().is_some_and(|d| d.is_empty())
+            && self
+                .direct_empty_at
+                .is_none_or(|t| t.elapsed() >= EMPTY_REDETECT)
+        {
+            self.direct = None;
+        }
         if self.direct.is_none() {
             let cfg = AppConfig::load();
             let ctrls = HidApiTransport::new()
                 .map(|t| DriverRegistry::new().detect_all(&t, &cfg))
                 .unwrap_or_default();
+            self.direct_empty_at = ctrls.is_empty().then(std::time::Instant::now);
             self.direct = Some(ctrls);
         }
         self.direct.as_mut().unwrap()
@@ -231,7 +248,11 @@ impl Backend {
             }
         }
         self.direct_active = Some(prof.name.clone());
-        self.direct_luminosity = luminosity.unwrap_or(prof.luminosity).min(100);
+        // Dark Zero turns LEDs off without resetting the user's luminosity.
+        let is_dark_zero = prof.name.trim().eq_ignore_ascii_case("Dark Zero");
+        if !(is_dark_zero && luminosity.is_none()) {
+            self.direct_luminosity = luminosity.unwrap_or(prof.luminosity).min(100);
+        }
         self.direct_last = Some(DirectLast::Profile {
             name: prof.name.clone(),
             target,
@@ -460,8 +481,8 @@ impl Backend {
             .ok_or_else(|| format!("device {device} not found"))?;
         ctrl.resize_zone(zone, size).map_err(|e| e.to_string())?;
         let key = ctrl.info().config_key();
-        let zcount = ctrl.zones().len();
-        cfg.set_zone_size(&key, zone, zcount, size);
+        let sizes: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
+        cfg.set_zone_size(&key, zone, &sizes, size);
         cfg.save().map_err(|e| e.to_string())?;
         Ok(Outcome {
             message: format!("Resized zone {zone} to {size} LEDs"),

@@ -5,6 +5,7 @@ pub mod color;
 pub mod config;
 pub mod controller;
 pub mod drivers;
+pub mod hotplug;
 pub mod ipc;
 pub mod openrgb_sdk;
 pub mod profile;

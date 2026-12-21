@@ -278,7 +278,7 @@ impl ArgbfyApp {
                 let text = if o.warnings.is_empty() {
                     o.message
                 } else {
-                    format!("{} - {}", o.message, o.warnings.join("; "))
+                    format!("{} - {}", o.message, o.warnings.join(" | "))
                 };
                 self.message = Some((text, false, Instant::now()));
             }
@@ -517,7 +517,7 @@ impl ArgbfyApp {
         ui.heading("Lighting");
         ui.label(
             RichText::new(
-                "Set solid colors, gradients, and hardware effects per controller or zone.",
+                "Set solid colors, gradients, and hardware effects for each controller or zone.",
             )
             .color(MUTED),
         );
@@ -723,7 +723,7 @@ impl ArgbfyApp {
                 if ui.button("Save").clicked() {
                     let name = self.gradient_name.trim().to_string();
                     if name.is_empty() || name.contains('/') {
-                        self.error("enter a valid profile name");
+                        self.error("Enter a valid profile name.");
                     } else {
                         let p = Profile {
                             name: name.clone(),
@@ -751,9 +751,7 @@ impl ArgbfyApp {
     fn studio_hardware(&mut self, ui: &mut egui::Ui) {
         let modes = self.modes_for_target();
         card(ui, |ui| {
-            ui.label(
-                RichText::new("Hardware effects reported by the selected controller(s)").strong(),
-            );
+            ui.label(RichText::new("Hardware effects of the selected controller(s)").strong());
             if modes.is_empty() {
                 ui.label(RichText::new("No controllers detected.").color(MUTED));
                 return;
@@ -824,7 +822,7 @@ impl ArgbfyApp {
                     if let Some(mode) = self.hw_mode.clone() {
                         let name = self.hw_name.trim().to_string();
                         if name.is_empty() || name.contains('/') {
-                            self.error("enter a valid profile name");
+                            self.error("Enter a valid profile name.");
                         } else {
                             let p = Profile {
                                 name: name.clone(),
@@ -1123,7 +1121,7 @@ impl ArgbfyApp {
                         }
                     }
                 });
-                ui.label(RichText::new("Saved to config.toml and the argbfy.service user unit (used on next daemon start).").color(MUTED).size(12.0));
+                ui.label(RichText::new("ARGBfy saves this to config.toml and to the argbfy.service user unit. The daemon uses it at the next start.").color(MUTED).size(12.0));
             });
             ui.add_space(10.0);
             card(ui, |ui| {
@@ -1190,7 +1188,7 @@ impl ArgbfyApp {
                 }
                 ui.label(
                     RichText::new(
-                        "Off by default. Requires i2c-dev udev rules for non-root access.",
+                        "This is off by default. Access without root requires the i2c-dev udev rules.",
                     )
                     .color(MUTED)
                     .size(12.0),
@@ -1211,9 +1209,9 @@ impl ArgbfyApp {
                         Ok(()) => {
                             self.autostart = auto;
                             self.info(if auto {
-                                "Autostart enabled"
+                                "Autostart is on"
                             } else {
-                                "Autostart disabled"
+                                "Autostart is off"
                             });
                         }
                         Err(e) => self.error(e.to_string()),
@@ -1313,7 +1311,7 @@ pub fn set_startup_profile(name: &str) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "Startup profile set to '{name}' in config.toml{note}"
+        "Set the startup profile to '{name}' in config.toml{note}."
     ))
 }
 
@@ -1771,7 +1769,7 @@ impl ArgbfyApp {
                         ui.end_row();
                         ui.label(RichText::new("Privacy / Offline").color(MUTED));
                         ui.label(
-                            "All assets are bundled. GitHub Releases is contacted only when you check for updates.",
+                            "The binaries contain all assets. ARGBfy connects to GitHub Releases only when you check for updates.",
                         );
                         ui.end_row();
                     });
@@ -1788,7 +1786,7 @@ impl ArgbfyApp {
                 ui.label(RichText::new("Updates").size(17.0).strong());
                 ui.label(
                     RichText::new(
-                        "Checks GitHub Releases only on request. Downloads are verified against SHA256SUMS and installed only after confirmation.",
+                        "ARGBfy checks GitHub Releases only when you ask. It verifies each download against SHA256SUMS. It installs the update only after you confirm.",
                     )
                     .size(12.0)
                     .color(MUTED),
@@ -1814,7 +1812,7 @@ impl ArgbfyApp {
                 match state_snapshot {
                     UpdateState::Idle => {
                         ui.label(
-                            RichText::new("No update check run in this session.").color(MUTED),
+                            RichText::new("No update check in this session.").color(MUTED),
                         );
                     }
                     UpdateState::Checking => {
@@ -1826,7 +1824,7 @@ impl ArgbfyApp {
                     UpdateState::UpToDate { current, latest } => {
                         ui.label(
                             RichText::new(format!(
-                                "You are up to date (installed v{current}, latest v{latest})."
+                                "You have the latest version (installed v{current}, latest v{latest})."
                             ))
                             .color(Color32::from_rgb(0x3d, 0xdc, 0x84)),
                         );
@@ -1858,7 +1856,7 @@ impl ArgbfyApp {
                                 } else {
                                     ui.label(
                                         RichText::new(
-                                            "No prebuilt Linux archive attached to this release.",
+                                            "This release has no package for this OS and architecture.",
                                         )
                                         .color(Color32::from_rgb(0xff, 0xb0, 0x20)),
                                     );
@@ -1899,7 +1897,7 @@ impl ArgbfyApp {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(format!(
-                                "Downloading, verifying SHA-256, and installing v{ver} into ~/.local/bin ..."
+                                "ARGBfy downloads v{ver}, verifies SHA-256, and installs it into ~/.local/bin ..."
                             ));
                         });
                     }
@@ -1917,7 +1915,7 @@ impl ArgbfyApp {
                     }
                     UpdateState::Error(err) => {
                         ui.label(
-                            RichText::new(format!("Update check/install note: {err}"))
+                            RichText::new(format!("Update check or install failed: {err}"))
                                 .color(Color32::from_rgb(0xff, 0xb0, 0x20)),
                         );
                     }

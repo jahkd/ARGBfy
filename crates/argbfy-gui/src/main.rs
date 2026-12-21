@@ -1,7 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //! ARGBfy desktop utility and Linux GNOME top-bar status icon.
 //!
-//! - argbfy-gui --minimized : lightweight tray loop on Linux (no window / GPU)
+//! - argbfy-gui --minimized : tray loop on Linux (no window / GPU). On Windows
+//!   it starts the daemon in the background and exits.
 //! - argbfy-gui [--window]  : open or focus the desktop window (single instance)
 //!   and make sure the tray icon is running on Linux.
 
@@ -11,6 +12,8 @@ mod instance;
 #[cfg(target_os = "linux")]
 mod tray;
 mod ui;
+#[cfg(target_os = "windows")]
+mod win_daemon;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,6 +39,20 @@ fn main() {
             return;
         }
         instance::ensure_tray_running();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Windows has no tray: --minimized (the login entry) only starts the
+        // daemon, which applies the startup profile.
+        let started = win_daemon::ensure_daemon_running();
+        if args.iter().any(|a| a == "--minimized" || a == "--tray") {
+            if let Err(e) = started {
+                eprintln!("argbfy-gui: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
 
     let check_updates = args.iter().any(|a| a == "--check-updates");

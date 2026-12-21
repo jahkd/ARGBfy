@@ -1,45 +1,115 @@
 # Changelog
 
-All notable changes to ARGBfy are documented in this file.
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+This file lists the notable changes in each ARGBfy release.
+It uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
+The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.2.0] - 2026-12-21
+
+### Fixed
+- **Controllers stayed undetected after a reboot.** A systemd user service can start before logind gives the `uaccess` ACL on `/dev/hidraw*`. The daemon got "Permission denied", found 0 controllers, and did not try again. The startup profile did not apply, so the LEDs stayed on the firmware effect. The new hotplug watcher (`argbfy_core::hotplug`) checks every 2 seconds. It detects the controller when it becomes accessible and applies the lighting again.
+- **Lighting was lost after suspend or a USB reconnect.** The daemon now detects a resume and each change of USB, SMBus, serial, or sysfs devices. It applies the last lighting again.
+- **Windows did not apply the startup profile at login.** The startup entry opened the window and did not start the daemon. `argbfy-gui --minimized` now starts `argbfy.exe daemon` in the background with no console window.
+- **Saved zone sizes set other headers to 0 LEDs.** A resize saved 0 for each zone that you did not change. ARGBfy now saves the current size of the other zones.
+- **Saved zone sizes did not survive a reboot on devices without a serial number.** The key contained the `/dev/hidrawN` path, which can change at each boot. The key is now `VID:PID` for these devices.
+- **Duplicate controllers on Linux.** hidapi lists one entry for each HID usage, with the same path. Detection now opens each path one time only.
+- **The QMK driver sent commands to keyboards with stock VIA firmware.** On stock VIA, command `0x09` saves to EEPROM. The driver sent it in each frame. The driver now requires a valid OpenRGB-QMK version reply before it writes.
+- **Wrong protocol on some coolers.** The `corsair-lighting-node` driver claimed Hydro Platinum, Pro XT, and Elite coolers. The `nzxt-hue2` driver claimed the Kraken X2 and M2. New drivers now handle these devices.
+- **One client could stop the daemon.** A client that connected and sent nothing blocked the daemon, the GUI, and the tray. Both sides of each connection now have timeouts.
+- **A second daemon took the socket of the first daemon.** The daemon now stops with an error if another daemon answers.
+- **`argbfy upgrade` changed the wrong file.** It wrote to `~/.local/bin`, but packages run `/usr/bin/argbfy`. The updater now replaces the binaries next to the running program. For a package or an AppImage, it tells you to install the new package.
+- **The updater could pick the checksum file of a different archive.** It now uses only `<asset>.sha256` or `SHA256SUMS`.
+- **ASUS Aura: old input reports caused wrong replies.** The driver now discards old reports before it reads the firmware and the configuration table.
+- **ASUS Aura: overflow with 16 fixed LEDs.** The effect color mask used `1u16 << 16`.
+- **Dark Zero in the GUI reset the luminosity** when no daemon ran.
+- **The GUI kept an empty controller list** from a detection before the udev ACL was ready.
+- **Profile names from IPC were not validated** in `find_profile_in`. On Windows, a name such as `C:x` could leave the profiles folder.
+- **The next save replaced a bad `config.toml` with defaults.** ARGBfy now copies it to `config.toml.bak` first. It writes the file through a temporary file and sets mode `0600` on Unix.
+- **OpenRGB SDK server and bridge:** they now limit color counts to the zone size and reject packets larger than 8 MiB. They recover from a poisoned lock. They reply to a controller index that is out of range. They follow the protocol version that the client asks for.
+- **Serial strips:** `open` used to wait for the DCD line on some USB adapters. It no longer waits.
+- **`argbfy drivers | head` panicked** on the closed pipe.
+- **The RPM package did not reload the udev rules** during installation.
+
+### Added
+- Release builds for Linux armv7 (`.deb` armhf, `.rpm` armv7hl, `.tar.gz`) and Windows x86 32-bit (Setup and `.zip`). CI checks all six targets.
+- 40 built-in profiles (81 in total), including color temperatures, pastels, flags, and nature gradients.
+- Software effects for controllers that do not have them in hardware: Candle Flicker, Fireplace, Heartbeat, Comet Cyan, Starfield, and Police Lights. The daemon renders them in Direct mode.
+- Drivers: `corsair-hydro-platinum` (13 coolers), `nzxt-kraken2` (Kraken X2 and M2), and `nzxt-smart-device-v1` (H500i and H700i cases). 53 drivers in total.
+- `scripts/ste-lint.py`, a linter for ASD-STE100 text (MIT, from danyuchn/asd-ste100-skill).
+
+### Changed
+- All documentation, CLI help, and GUI text use ASD-STE100 Simplified Technical English.
+- The Lian Li driver opens only the lighting interface.
+- The Corsair Commander Core and Commander Core XT are no longer listed. They need a different protocol, which ARGBfy does not have yet.
+
+### Notes
+- The version fields for OpenRGB SDK clients older than protocol 4, and the list of accepted OpenRGB-QMK versions, come from the OpenRGB protocol. No real client or keyboard tested them.
 
 ## [1.1.2] - 2026-12-20
 
 ### Fixed
-- **Reduced USB HID bus traffic during software dimming:** lowered the daemon software-dimming animation loop from 20 FPS to 10 FPS (`FRAME_INTERVAL_MS = 100`) and added per-`(device, zone)` RGB frame deduplication (`FrameCache`) to skip strictly identical quantized frames.
-- **Reaped spawned GUI child processes:** reaped `argbfy-gui` children spawned by the Linux tray and single-instance launcher via a detached waiter thread so exiting windows never leave `<defunct>` zombie processes.
-- **Fixed `60-argbfy.rules` udev rule syntax:** moved model comments onto standalone comment lines above each rule so `udevadm verify` passes with zero errors on systemd 259 while keeping all 1,220 device permissions unchanged.
-- **Eliminated unnecessary 500 ms idle GUI repaints:** replaced unconditional 500 ms repaint polling in `argbfy-gui` with event-driven repaint wakeups for tray/CLI window commands and update threads, waking on a 3 s background status refresh interval (or sooner for expiring toasts and in-flight updates).
+- **Less USB HID bus traffic during software dimming:**
+  - The daemon software-dimming animation loop now runs at 10 FPS, not 20 FPS (`FRAME_INTERVAL_MS = 100`).
+  - A per-`(device, zone)` RGB frame cache (`FrameCache`) skips quantized frames that are strictly identical to the previous frame.
+- **Reap GUI child processes:** The Linux tray and the single-instance launcher start `argbfy-gui` child processes. A detached waiter thread now reaps each child. Closed windows no longer leave `<defunct>` zombie processes.
+- **Correct `60-argbfy.rules` udev rule syntax:** Model comments now sit on standalone comment lines above each rule. `udevadm verify` passes with zero errors on systemd 259. All 1,220 device permissions stay the same.
+- **No unnecessary 500 ms idle GUI repaints:**
+  - `argbfy-gui` no longer polls for a repaint every 500 ms.
+  - Tray/CLI window commands and update threads now send event-driven repaint wakeups.
+  - A background status refresh wakes the GUI every 3 s. Expiring toasts and in-flight updates wake it sooner.
 
 ## [1.1.1] - 2026-12-20
 
 ### Added
-- Expanded to **50 built-in drivers** and **1,219 verified USB VID:PIDs** across **7 transports** (`USB HID`, `HTTP`, `UDP`, `TCP`, `Serial`, Linux `Sysfs`, and `SMBus/I2C`):
-  - **Shared-protocol USB HID sweep (9 new drivers + expanded Razer table):** QMK/VIA/OpenRGB-QMK (`0xFF60:0x61` raw HID + 426 verified Keychron QMK IDs), Logitech G HID++ 2.0 Lightsync (`0x8070`/`0x8071`), SteelSeries HID RGB, HyperX Alloy/Pulsefire/QuadCast, Wooting V1/V2/V3 RGB565 (`0x1337`/`0xFF55`), Corsair iCUE LINK System Hub (`0xFF42`), ASRock Polychrome USB, Thermaltake Riing & EVGA USB, ASUS ROG USB peripherals, and 187 additional verified Razer Chroma peripheral IDs.
-  - **Smart lighting & Home Assistant MQTT (7 new drivers):** Philips Hue Bridge (HTTP REST CIE xy), Nanoleaf (HTTP OpenAPI), LIFX (UDP port 56700 HSBK), Yeelight (TCP port 55443 JSON-RPC), TP-Link Kasa (TCP port 9999 XOR), Elgato Key Light / Light Strip (HTTP port 9123), and pure-Rust **Home Assistant MQTT 3.1.1** (`ha_mqtt` for Matter, Thread, and Zigbee lights).
-  - **PC hardware & cross-platform SMBus:** Linux `/sys/class/leds` multicolor/RGB driver (`linux-sysfs-leds`), **ASRock Polychrome v2 SMBus**, **EVGA / Sapphire / Palit / Gainward / Zotac GPU I2C** drivers, and a native **Windows PawnIO** SMBus backend (`\\.\PawnIO`, no WinRing0).
-  - **Optional OpenRGB SDK v6 TCP Server & Client Bridge (`openrgb_sdk.rs`, port 6742, off by default):** lets OpenRGB SDK apps control ARGBfy natively (`openrgb_sdk_server = true`) and optionally bridges legacy OpenRGB controllers (`openrgb_bridge_endpoints`).
-- **System tray "Check for Updates" menu item:** raises the ARGBfy window to the About tab and triggers the GitHub Releases version check (always prompting before downloading or installing).
-- Byte-level mock-transport unit tests for every new driver and transport, zero-duplicate VID:PID conformance verification, and GUI tray/window-command unit tests (109 workspace tests total).
+- **50 built-in drivers** and **1,219 verified USB VID:PIDs** across **7 transports**: `USB HID`, `HTTP`, `UDP`, `TCP`, `Serial`, Linux `Sysfs`, and `SMBus/I2C`.
+  - **Shared-protocol USB HID sweep (9 new drivers and a larger Razer table):**
+    - QMK/VIA/OpenRGB-QMK (`0xFF60:0x61` raw HID and 426 verified Keychron QMK IDs).
+    - Logitech G HID++ 2.0 Lightsync (`0x8070`/`0x8071`), SteelSeries HID RGB, and HyperX Alloy/Pulsefire/QuadCast.
+    - Wooting V1/V2/V3 RGB565 (`0x1337`/`0xFF55`) and Corsair iCUE LINK System Hub (`0xFF42`).
+    - ASRock Polychrome USB, Thermaltake Riing and EVGA USB, and ASUS ROG USB peripherals.
+    - 187 more verified Razer Chroma peripheral IDs.
+  - **Smart lighting and Home Assistant MQTT (7 new drivers):**
+    - Philips Hue Bridge (HTTP REST CIE xy), Nanoleaf (HTTP OpenAPI), and LIFX (UDP port 56700 HSBK).
+    - Yeelight (TCP port 55443 JSON-RPC), TP-Link Kasa (TCP port 9999 XOR), and Elgato Key Light / Light Strip (HTTP port 9123).
+    - Pure-Rust **Home Assistant MQTT 3.1.1** (`ha_mqtt`) for Matter, Thread, and Zigbee lights.
+  - **PC hardware and cross-platform SMBus:**
+    - Linux `/sys/class/leds` multicolor/RGB driver (`linux-sysfs-leds`).
+    - **ASRock Polychrome v2 SMBus** and **EVGA / Sapphire / Palit / Gainward / Zotac GPU I2C** drivers.
+    - A native **Windows PawnIO** SMBus backend (`\\.\PawnIO`, no WinRing0).
+  - **Optional OpenRGB SDK v6 TCP server and client bridge (`openrgb_sdk.rs`, port 6742, off by default):**
+    - With `openrgb_sdk_server = true`, OpenRGB SDK apps control ARGBfy directly.
+    - With `openrgb_bridge_endpoints`, ARGBfy can bridge legacy OpenRGB controllers.
+- **System tray "Check for Updates" menu item:** It opens the ARGBfy window on the About tab and starts the GitHub Releases version check. It always prompts before it downloads or installs an update.
+- New tests (109 workspace tests in total):
+  - Byte-level mock-transport unit tests for each new driver and transport.
+  - A conformance test that verifies zero duplicate VID:PIDs.
+  - GUI tray and window-command unit tests.
 
 ## [1.1.0] - 2026-12-20
 
 ### Added
-- Multi-transport architecture in `argbfy-core` with production backends and deterministic in-memory mocks: `HidTransport`, `HttpTransport`, `UdpTransport`, `SerialTransport` (Linux termios / OS file handle), and `SmbusTransport` (Linux `/dev/i2c-*` pure-Rust ioctl).
-- **27 built-in drivers** and **274 verified USB VID:PIDs** (up from 9 drivers and 44 USB IDs):
+- Multi-transport architecture in `argbfy-core`. Each transport has a production backend and a deterministic in-memory mock:
+  - `HidTransport`, `HttpTransport`, and `UdpTransport`.
+  - `SerialTransport` (Linux termios / OS file handle).
+  - `SmbusTransport` (Linux `/dev/i2c-*` pure-Rust ioctl).
+- **27 built-in drivers** and **274 verified USB VID:PIDs**. The previous release had 9 drivers and 44 USB IDs.
   - **New USB HID drivers:** USB-IF **HID LampArray** (Usage Page `0x0059`, deduplicated against vendor HID drivers), **Nollie / Prism8** (1/8/16/28/32CH HS/FS), and **DRGB / DeepRGB / Airgoo / YICO** (V2/V3/V4/V5).
-  - **Network drivers:** **E1.31 (sACN)**, **DDP**, **Art-Net 4 (ArtDMX)**, **Govee LAN**, **Philips WiZ**, and **Twinkly** (HTTP xled v1 + UDP 7777 realtime), alongside WLED refactored onto `HttpTransport`.
+  - **Network drivers:** **E1.31 (sACN)**, **DDP**, **Art-Net 4 (ArtDMX)**, **Govee LAN**, **Philips WiZ**, and **Twinkly** (HTTP xled v1 and UDP 7777 realtime). The WLED driver now uses `HttpTransport`.
   - **Serial strip drivers:** **Adalight** and **TPM2** over USB-Serial.
-  - **Linux SMBus/I2C drivers (opt-in via `smbus_enabled = true`):** **ENE SMBus** (G.Skill Trident Z, TeamGroup, Patriot, ADATA/XPG, ASUS Aura SMBus), **Corsair Vengeance/Dominator DRAM**, **Crucial Ballistix DRAM**, **Kingston Fury DDR4/DDR5 DRAM**, and **ASUS / Gigabyte / MSI GPU I2C**.
-- Settings tab toggle for opt-in Linux `/dev/i2c-*` SMBus/I2C probing and `i2c-dev` rule in `argbfy udev`.
-- Byte-level mock-transport unit tests for every driver plus VID:PID uniqueness and luminosity scaling conformance tests (85 workspace tests total).
+  - **Linux SMBus/I2C drivers (opt-in with `smbus_enabled = true`):**
+    - **ENE SMBus** (G.Skill Trident Z, TeamGroup, Patriot, ADATA/XPG, ASUS Aura SMBus).
+    - **Corsair Vengeance/Dominator DRAM**, **Crucial Ballistix DRAM**, and **Kingston Fury DDR4/DDR5 DRAM**.
+    - **ASUS / Gigabyte / MSI GPU I2C**.
+- A Settings tab toggle for opt-in Linux `/dev/i2c-*` SMBus/I2C probing. `argbfy udev` now writes an `i2c-dev` rule.
+- New tests (85 workspace tests in total):
+  - Byte-level mock-transport unit tests for each driver.
+  - Conformance tests for VID:PID uniqueness and luminosity scaling.
 
 ### Fixed
 - Corrected 4 USB VID:PID table mismatches against verified hardware IDs:
-  - Cooler Master: removed SK622 keyboard `2516:0149` and unverified `2516:0129`; mapped Small ARGB (`0x1000`), Gen 2 A1 (`0x0173`), Gen 2 A1 V2 (`0x01C9`), and Gen 2 A1 Mini (`0x01CB`).
-  - Corsair: mapped `1B1C:0C22` to Hydro H150i Pro XT and `1B1C:0C23` to iCUE LT100.
-  - MSI: moved `7B93` from vendor `0x0DB0` to `0x1462` and expanded verified `0x1462` Mystic Light motherboard IDs.
+  - Cooler Master: Removed SK622 keyboard `2516:0149` and unverified `2516:0129`. Mapped Small ARGB (`0x1000`), Gen 2 A1 (`0x0173`), Gen 2 A1 V2 (`0x01C9`), and Gen 2 A1 Mini (`0x01CB`).
+  - Corsair: Mapped `1B1C:0C22` to Hydro H150i Pro XT and `1B1C:0C23` to iCUE LT100.
+  - MSI: Moved `7B93` from vendor `0x0DB0` to `0x1462`. Added more verified `0x1462` Mystic Light motherboard IDs.
   - Corrected model labels for Lian Li `0CF2:A105` (`Uni Hub - SL V2 v0.5`) and NZXT `1E71:200B` (`Hue 2 Motherboard`).
 
 ## [1.0.4] - 2026-12-20
@@ -49,48 +119,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Profile categories: Essentials, Solids & Accents, Ambient & Workspace, Neon & Synth, Nature & Sky, Hardware Effects, and Custom for user-saved profiles.
 - Profiles tab: category filter pills with counts, a search box, and profiles listed under category headers.
 - `argbfy profiles [--category <name>]`, equivalent to `argbfy profile list`, prints profiles grouped by category.
-- Linux tray: **Quick Profiles** lists profiles in one submenu per category. The submenu holding the active profile is marked with `*`.
+- Linux tray: **Quick Profiles** lists profiles in one submenu per category. A `*` marks the submenu that holds the active profile.
 
 ### Changed
-- Profile lists are ordered by category, then by name.
-- The daemon installs missing built-in profiles on start and rewrites missing or legacy profile categories (`utility`, `gradient`, `animated`) without changing other fields.
-- Saved profiles without a `category` field load as Custom, or use their built-in category if the name matches a built-in profile.
+- Profile lists sort by category, then by name.
+- The daemon installs missing built-in profiles on start. It rewrites missing or legacy profile categories (`utility`, `gradient`, `animated`) and keeps all other fields.
+- Saved profiles without a `category` field load as Custom. If the name matches a built-in profile, they load with the built-in category.
 
 ## [1.0.3] - 2026-12-20
 
 ### Fixed
-- Luminosity now applies to hardware-animated modes on controllers without a hardware brightness register. When the daemon is running and luminosity is between 1% and 99%, it renders the effect in Direct mode at about 20 FPS and scales each frame. Changing luminosity while this runs updates the level without restarting the animation. At 100% the native hardware effect is used.
-- 0% luminosity turns the LEDs off, including on hardware-animated modes.
+- Luminosity now applies to hardware-animated modes on controllers without a hardware brightness register.
+  - When the daemon runs and luminosity is between 1% and 99%, the daemon renders the effect in Direct mode at about 20 FPS. It scales each frame.
+  - A luminosity change during this rendering updates the level and does not restart the animation.
+  - At 100%, the controller uses the native hardware effect.
+- 0% luminosity switches off the LEDs, also on hardware-animated modes.
 - The daemon applies the configured default luminosity to the startup profile.
 
 ### Changed
 - Set explicit `permissions: contents: read` in the CI workflow (CodeQL `actions/missing-workflow-permissions`).
-- Tightened wording across the README, docs, GUI labels, CLI help, and built-in profile descriptions. Profile names are unchanged.
+- Tightened wording across the README, docs, GUI labels, CLI help, and built-in profile descriptions. Profile names stay the same.
 - Renamed the GUI "Lighting Studio" tab to "Lighting".
 
 ## [1.0.2] - 2026-12-19
 
 ### Added
-- First fully CI-built multi-arch release, published by `.github/workflows/release.yml`.
+- First multi-arch release that CI builds completely. `.github/workflows/release.yml` publishes it.
 - Linux x86_64 and aarch64 packages: `.tar.gz`, `.deb`, `.rpm`, and `.AppImage`.
 - Windows x86_64 and aarch64 packages: portable `.zip` and Inno Setup installer (`-setup.exe`).
 - A `.sha256` file for every artifact, plus combined `SHA256SUMS` and `SHA256SUMS.txt`.
 - Updated documentation for Linux and Windows installation, cross-platform architecture, and packaging.
 
 ### Changed
-- Supersedes the earlier v1.0.0 and v1.0.1 releases and tags, which were removed.
+- Supersedes the earlier v1.0.0 and v1.0.1 releases and tags. We removed those releases and tags.
 - Removed the personal About section from the top of `README.md`.
 
 ## [1.0.1] - 2026-12-19
 
 ### Added
 - Cross-platform support for **Linux (`x86_64`, `aarch64`)** and **Windows (`x86_64`, `aarch64`)**.
-- Windows GUI subsystem flag (`windows_subsystem = "windows"`) so `argbfy-gui.exe` launches without a console window while `argbfy.exe` remains a console CLI.
+- Windows GUI subsystem flag (`windows_subsystem = "windows"`). `argbfy-gui.exe` starts without a console window. `argbfy.exe` stays a console CLI.
 - Loopback TCP IPC (`127.0.0.1:47391`) on Windows alongside Unix domain sockets on Linux.
 - Multi-format release packaging: Linux `.tar.gz`, `.deb`, `.rpm`, `.AppImage`, plus Windows portable `.zip` and Inno Setup `.exe` installer (`packaging/windows/argbfy.iss`).
-- About GUI tab with embedded app icon, compile-time git commit hash and build date, supported controller families table, and on-demand **Check for Updates** with explicit confirm-before-upgrade.
+- About GUI tab:
+  - Embedded app icon, compile-time git commit hash, and build date.
+  - A table of supported controller families.
+  - On-demand **Check for Updates** with explicit confirm-before-upgrade.
 - `argbfy version` and `argbfy upgrade [--check] [--yes]` CLI commands with fail-closed SHA-256 verification and `.tar.gz` + `.zip` support.
-- Multi-vendor driver support: ASUS Aura USB, Corsair, NZXT Hue 2, MSI Mystic Light, Gigabyte RGB Fusion 2.0, Lian Li Uni Hub, Cooler Master ARGB, Razer Chroma, and WLED HTTP.
+- Multi-vendor driver support:
+  - ASUS Aura USB, Corsair, NZXT Hue 2, MSI Mystic Light, and Gigabyte RGB Fusion 2.0.
+  - Lian Li Uni Hub, Cooler Master ARGB, Razer Chroma, and WLED HTTP.
 - 19 built-in lighting profiles, perceptual gamma 2.2 & linear luminosity control, Unix-socket daemon, `eframe`/`egui` desktop studio, and GNOME StatusNotifier tray icon.
 - Documentation (`README.md`, `AGENTS.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, `docs/ADDING_CONTROLLERS.md`, `docs/DEVELOPMENT.md`).
 

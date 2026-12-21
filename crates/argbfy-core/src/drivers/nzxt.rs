@@ -14,18 +14,6 @@ const LEDS_PER_CHUNK: usize = 20;
 const SUPPORTED: &[SupportedDevice] = &[
     SupportedDevice {
         vendor: "NZXT",
-        model: "Kraken X2 Series",
-        vendor_id: NZXT_VID,
-        product_id: 0x170E,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Kraken M2 Series",
-        vendor_id: NZXT_VID,
-        product_id: 0x1715,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
         model: "Hue 2",
         vendor_id: NZXT_VID,
         product_id: 0x2001,

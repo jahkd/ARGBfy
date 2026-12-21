@@ -225,9 +225,19 @@ impl Profile {
                     }
                     return Ok(None);
                 }
-                let mode_idx = ctrl.find_mode(mode).ok_or_else(|| {
-                    ControllerError::UnsupportedMode(mode.clone(), ctrl.info().name.clone())
-                })?;
+                let Some(mode_idx) = ctrl.find_mode(mode) else {
+                    if crate::animation::is_renderable(mode) {
+                        // Software-only effect: write the first frame now. The
+                        // daemon animates it in Direct mode. Without the daemon
+                        // (--direct) the LEDs keep this first frame.
+                        render_software_first_frame(ctrl, mode, *color, effective_lum, curve)?;
+                        return Ok(None);
+                    }
+                    return Err(ControllerError::UnsupportedMode(
+                        mode.clone(),
+                        ctrl.info().name.clone(),
+                    ));
+                };
                 let hw_brightness = ctrl.modes()[mode_idx].capabilities.hardware_brightness;
                 let scaled_color = color.map(|c| c.scale_luminosity(effective_lum, curve));
                 if effective_lum < 100 && !hw_brightness && scaled_color.is_none() {
@@ -243,6 +253,24 @@ impl Profile {
         }
         Ok(warning)
     }
+}
+
+fn render_software_first_frame(
+    ctrl: &mut dyn RgbController,
+    mode: &str,
+    color: Option<Rgb>,
+    luminosity: u8,
+    curve: LuminosityCurve,
+) -> Result<()> {
+    let counts: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
+    for (zi, count) in counts.into_iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let frame = crate::animation::render_frame(mode, count, 0.0, color);
+        ctrl.set_zone_leds(zi, &scale_colors(&frame, luminosity, curve))?;
+    }
+    Ok(())
 }
 
 /// Apply a solid color (already luminosity-scaled by the caller) to one zone.
@@ -308,6 +336,24 @@ impl Profile {
                 apply_zone_gradient(ctrl, zone_idx, &scaled, *cycle_leds)?;
                 Ok(None)
             }
+            ProfileEffect::HardwareMode { mode, color }
+                if ctrl.find_mode(mode).is_none() && crate::animation::is_renderable(mode) =>
+            {
+                // Software effect: write the first frame to this zone only. The
+                // daemon animates the same zone.
+                let count = ctrl
+                    .zones()
+                    .get(zone_idx)
+                    .ok_or(ControllerError::InvalidZone(zone_idx, ctrl.zones().len()))?
+                    .leds_count;
+                if count > 0 && effective_lum > 0 {
+                    let frame = crate::animation::render_frame(mode, count, 0.0, *color);
+                    ctrl.set_zone_leds(zone_idx, &scale_colors(&frame, effective_lum, curve))?;
+                } else if count > 0 {
+                    ctrl.set_zone_leds(zone_idx, &vec![Rgb::BLACK; count])?;
+                }
+                Ok(None)
+            }
             ProfileEffect::HardwareMode { mode, .. } => {
                 let warning = self.apply(ctrl, luminosity_override, curve)?;
                 Ok(Some(warning.unwrap_or_else(|| {
@@ -352,7 +398,9 @@ pub fn validate_profile_name(name: &str) -> Result<&str> {
         || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed == "."
+        || trimmed.contains(':')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || !is_single_normal_component(trimmed)
     {
         return Err(ControllerError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -360,6 +408,16 @@ pub fn validate_profile_name(name: &str) -> Result<&str> {
         )));
     }
     Ok(trimmed)
+}
+
+/// True when `name` is exactly one plain path component (no root, prefix,
+/// parent, or current-dir components on any platform).
+fn is_single_normal_component(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 pub fn delete_profile(name: &str) -> Result<bool> {
@@ -431,6 +489,33 @@ pub fn builtin_profiles() -> Vec<Profile> {
             },
             luminosity: 100,
         },
+        Profile {
+            name: "Warm White 2700K".into(),
+            category: ProfileCategory::Essentials,
+            description: "Warm white (#FFA757), near 2700K".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFA757"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Neutral White 4000K".into(),
+            category: ProfileCategory::Essentials,
+            description: "Neutral white (#FFD1A3), near 4000K".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFD1A3"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Daylight 6500K".into(),
+            category: ProfileCategory::Essentials,
+            description: "Daylight white (#FFF9FD), near 6500K".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFF9FD"),
+            },
+            luminosity: 100,
+        },
         // Solids & Accents
         Profile {
             name: "Crimson".into(),
@@ -492,6 +577,87 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Solid violet (#8A2BE2)".into(),
             effect: ProfileEffect::Solid {
                 color: hex("#8A2BE2"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Pastel Pink".into(),
+            category: ProfileCategory::Solids,
+            description: "Soft pastel pink (#FFB3D1)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFB3D1"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Pastel Mint".into(),
+            category: ProfileCategory::Solids,
+            description: "Soft pastel mint (#B5F5D0)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#B5F5D0"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Pastel Lavender".into(),
+            category: ProfileCategory::Solids,
+            description: "Soft pastel lavender (#CDB4FF)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#CDB4FF"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Pastel Peach".into(),
+            category: ProfileCategory::Solids,
+            description: "Soft pastel peach (#FFCBA4)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFCBA4"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Pastel Sky".into(),
+            category: ProfileCategory::Solids,
+            description: "Soft pastel sky blue (#A7D8FF)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#A7D8FF"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Teal".into(),
+            category: ProfileCategory::Solids,
+            description: "Solid teal (#00B3A4)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#00B3A4"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Magenta".into(),
+            category: ProfileCategory::Solids,
+            description: "Solid magenta (#FF00AA)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FF00AA"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Gold".into(),
+            category: ProfileCategory::Solids,
+            description: "Solid gold (#FFC800)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FFC800"),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Blaze Orange".into(),
+            category: ProfileCategory::Solids,
+            description: "Solid blaze orange (#FF5A00)".into(),
+            effect: ProfileEffect::Solid {
+                color: hex("#FF5A00"),
             },
             luminosity: 100,
         },
@@ -559,6 +725,26 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#14213D"),
                 ],
                 cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Mono Slate".into(),
+            category: ProfileCategory::Ambient,
+            description: "Monochrome slate and steel gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![hex("#2E3440"), hex("#6B7A8F"), hex("#B8C4D6")],
+                cycle_leds: 24,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Reading Nook".into(),
+            category: ProfileCategory::Ambient,
+            description: "Warm amber to soft cream gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![hex("#FF9E4A"), hex("#FFC98B"), hex("#FFE7C2")],
+                cycle_leds: 24,
             },
             luminosity: 100,
         },
@@ -677,6 +863,78 @@ pub fn builtin_profiles() -> Vec<Profile> {
             },
             luminosity: 100,
         },
+        Profile {
+            name: "Miami Nights".into(),
+            category: ProfileCategory::Neon,
+            description: "Hot pink, aqua, and purple gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![hex("#FF3CAC"), hex("#2BD2FF"), hex("#784BA0")],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Acid Rave".into(),
+            category: ProfileCategory::Neon,
+            description: "Acid green, yellow, and magenta gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![hex("#B6FF00"), hex("#FFF000"), hex("#FF00C8")],
+                cycle_leds: 14,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Hotline".into(),
+            category: ProfileCategory::Neon,
+            description: "Neon pink and electric blue gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![hex("#FF2079"), hex("#1C1CFF")],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Pride".into(),
+            category: ProfileCategory::Neon,
+            description: "Six-stripe rainbow flag gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#E40303"),
+                    hex("#FF8C00"),
+                    hex("#FFED00"),
+                    hex("#008026"),
+                    hex("#004DFF"),
+                    hex("#750787"),
+                ],
+                cycle_leds: 18,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Trans Pride".into(),
+            category: ProfileCategory::Neon,
+            description: "Light blue, pink, and white flag gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#5BCEFA"),
+                    hex("#F5A9B8"),
+                    hex("#FFFFFF"),
+                    hex("#F5A9B8"),
+                ],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Bi Pride".into(),
+            category: ProfileCategory::Neon,
+            description: "Magenta, lavender, and royal blue flag gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![hex("#D60270"), hex("#9B4F96"), hex("#0038A8")],
+                cycle_leds: 15,
+            },
+            luminosity: 100,
+        },
         // Nature & Sky
         Profile {
             name: "aurora".into(),
@@ -783,6 +1041,111 @@ pub fn builtin_profiles() -> Vec<Profile> {
             },
             luminosity: 100,
         },
+        Profile {
+            name: "Sunrise".into(),
+            category: ProfileCategory::Nature,
+            description: "Peach, gold, and pale sky gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#FF7E5F"),
+                    hex("#FEB47B"),
+                    hex("#FFE29A"),
+                    hex("#9AD0EC"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Northern Lights".into(),
+            category: ProfileCategory::Nature,
+            description: "Green and teal bands on deep blue".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#0B3D91"),
+                    hex("#00FFA3"),
+                    hex("#03E1FF"),
+                    hex("#2B1055"),
+                ],
+                cycle_leds: 22,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Ocean Depth".into(),
+            category: ProfileCategory::Nature,
+            description: "Cyan to deep navy gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#00C6FF"),
+                    hex("#0072FF"),
+                    hex("#00337A"),
+                    hex("#001233"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Forest Canopy".into(),
+            category: ProfileCategory::Nature,
+            description: "Moss, fern, and pine green gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#1B4332"),
+                    hex("#40916C"),
+                    hex("#95D5B2"),
+                    hex("#2D6A4F"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Galaxy".into(),
+            category: ProfileCategory::Nature,
+            description: "Indigo, violet, and pink gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#0F0C29"),
+                    hex("#302B63"),
+                    hex("#8E44AD"),
+                    hex("#FF6FD8"),
+                ],
+                cycle_leds: 22,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Ember".into(),
+            category: ProfileCategory::Nature,
+            description: "Dark red, orange, and gold gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#7A0000"),
+                    hex("#FF3D00"),
+                    hex("#FF9100"),
+                    hex("#FFC400"),
+                ],
+                cycle_leds: 16,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Autumn".into(),
+            category: ProfileCategory::Nature,
+            description: "Russet, pumpkin, and golden leaf gradient".into(),
+            effect: ProfileEffect::Gradient {
+                palette: vec![
+                    hex("#8B2500"),
+                    hex("#D2691E"),
+                    hex("#FFB000"),
+                    hex("#A0522D"),
+                ],
+                cycle_leds: 20,
+            },
+            luminosity: 100,
+        },
         // Hardware Effects
         Profile {
             name: "motherboard-default".into(),
@@ -860,6 +1223,136 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Hardware Red Pulse animation effect".into(),
             effect: ProfileEffect::HardwareMode {
                 mode: "Red Pulse".into(),
+                color: None,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Breathing Red".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Breathing effect in red (#FF0000)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Breathing".into(),
+                color: Some(hex("#FF0000")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Breathing Green".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Breathing effect in green (#00FF40)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Breathing".into(),
+                color: Some(hex("#00FF40")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Breathing White".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Breathing effect in white (#FFFFFF)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Breathing".into(),
+                color: Some(hex("#FFFFFF")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Breathing Purple".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Breathing effect in purple (#9D00FF)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Breathing".into(),
+                color: Some(hex("#9D00FF")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Breathing Amber".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Breathing effect in amber (#FFB000)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Breathing".into(),
+                color: Some(hex("#FFB000")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Chase Cyan".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Chase effect in cyan (#00E5FF)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Chase".into(),
+                color: Some(hex("#00E5FF")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Flashing Red Alert".into(),
+            category: ProfileCategory::Hardware,
+            description: "Hardware Flashing effect in red (#FF0000)".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Flashing".into(),
+                color: Some(hex("#FF0000")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Candle Flicker".into(),
+            category: ProfileCategory::Hardware,
+            description: "Software effect: flickering warm candle light.".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Candle Flicker".into(),
+                color: Some(hex("#FF8A1E")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Fireplace".into(),
+            category: ProfileCategory::Hardware,
+            description: "Software effect: red and orange flames.".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Fire".into(),
+                color: None,
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Heartbeat".into(),
+            category: ProfileCategory::Hardware,
+            description: "Software effect: red double pulse like a heartbeat.".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Heartbeat".into(),
+                color: Some(hex("#FF0020")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Comet Cyan".into(),
+            category: ProfileCategory::Hardware,
+            description: "Software effect: cyan comet with a fading tail.".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Comet".into(),
+                color: Some(hex("#00D4FF")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Starfield".into(),
+            category: ProfileCategory::Hardware,
+            description: "Software effect: white stars that twinkle at random.".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Starfield".into(),
+                color: Some(hex("#FFFFFF")),
+            },
+            luminosity: 100,
+        },
+        Profile {
+            name: "Police Lights".into(),
+            category: ProfileCategory::Hardware,
+            description: "Software effect: red and blue flashes.".into(),
+            effect: ProfileEffect::HardwareMode {
+                mode: "Police".into(),
                 color: None,
             },
             luminosity: 100,
@@ -1066,18 +1559,27 @@ pub fn find_profile(name: &str) -> Option<Profile> {
 
 pub fn find_profile_in(dir: &Path, name: &str) -> Option<Profile> {
     let needle = name.trim();
-    let exact = dir.join(format!("{needle}.json"));
-    if exact.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&exact) {
-            if let Ok(mut p) = serde_json::from_str::<Profile>(&raw) {
-                normalize_category(&mut p);
-                return Some(p);
-            }
+    // Names arrive over daemon IPC: never join an unvalidated name onto the
+    // profiles dir. Invalid names can still match built-ins or stored names.
+    if let Ok(safe) = validate_profile_name(needle) {
+        let exact = dir.join(format!("{safe}.json"));
+        if let Some(p) = read_profile_file(&exact) {
+            return Some(p);
         }
     }
     list_profiles_in(dir)
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(needle))
+}
+
+fn read_profile_file(path: &Path) -> Option<Profile> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut p = serde_json::from_str::<Profile>(&raw).ok()?;
+    normalize_category(&mut p);
+    Some(p)
 }
 
 #[cfg(test)]
@@ -1146,7 +1648,7 @@ mod tests {
     fn builtin_catalog_keeps_original_19_and_expands() {
         let all = builtin_profiles();
         assert!(
-            (30..=45).contains(&all.len()),
+            (70..=90).contains(&all.len()),
             "unexpected catalog size {}",
             all.len()
         );
@@ -1209,14 +1711,126 @@ mod tests {
                 }
                 ProfileEffect::HardwareMode { mode, .. } => {
                     assert!(
-                        ctrl.find_mode(mode).is_some(),
-                        "{}: unknown ASUS mode {mode}",
+                        ctrl.find_mode(mode).is_some() || crate::animation::is_renderable(mode),
+                        "{}: mode {mode} is neither an ASUS mode nor a software effect",
                         p.name
                     );
                     assert_eq!(p.category, ProfileCategory::Hardware);
                 }
             }
             assert!(!p.preview_palette().is_empty(), "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn validate_profile_name_rejects_drive_prefixes_and_multi_component_paths() {
+        for bad in [
+            "C:x",
+            "C:",
+            "a:b",
+            "..",
+            ".",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "\\\\server\\share",
+            "",
+            "   ",
+            "bad\nname",
+        ] {
+            assert!(
+                validate_profile_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        for good in [
+            "Dark Zero",
+            "Warm White 2700K",
+            "my-profile_1",
+            "  padded  ",
+        ] {
+            assert!(
+                validate_profile_name(good).is_ok(),
+                "{good:?} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn find_profile_in_never_reads_outside_dir_for_invalid_names() {
+        let root = temp_dir("find-escape");
+        let dir = root.join("profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut outside = builtin_profiles()[1].clone();
+        outside.name = "Outside Secret".into();
+        std::fs::write(
+            root.join("escape.json"),
+            serde_json::to_string(&outside).unwrap(),
+        )
+        .unwrap();
+        assert!(find_profile_in(&dir, "../escape").is_none());
+        let abs = root.join("escape");
+        assert!(find_profile_in(&dir, abs.to_str().unwrap()).is_none());
+        // Built-in names still resolve, case-insensitively.
+        let p = find_profile_in(&dir, "  breathing red ").unwrap();
+        assert_eq!(p.name, "Breathing Red");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_builtin_profiles_are_present_in_expected_categories() {
+        let all = builtin_profiles();
+        let cat_of = |n: &str| {
+            all.iter()
+                .find(|p| p.name == n)
+                .unwrap_or_else(|| panic!("missing {n}"))
+                .category
+        };
+        for n in ["Warm White 2700K", "Neutral White 4000K", "Daylight 6500K"] {
+            assert_eq!(cat_of(n), ProfileCategory::Essentials, "{n}");
+        }
+        for n in [
+            "Pastel Pink",
+            "Pastel Mint",
+            "Pastel Lavender",
+            "Teal",
+            "Gold",
+        ] {
+            assert_eq!(cat_of(n), ProfileCategory::Solids, "{n}");
+        }
+        for n in ["Miami Nights", "Pride", "Trans Pride", "Bi Pride"] {
+            assert_eq!(cat_of(n), ProfileCategory::Neon, "{n}");
+        }
+        for n in [
+            "Sunrise",
+            "Northern Lights",
+            "Ocean Depth",
+            "Galaxy",
+            "Ember",
+        ] {
+            assert_eq!(cat_of(n), ProfileCategory::Nature, "{n}");
+        }
+        for n in [
+            "Breathing Red",
+            "Breathing White",
+            "Chase Cyan",
+            "Flashing Red Alert",
+        ] {
+            assert_eq!(cat_of(n), ProfileCategory::Hardware, "{n}");
+        }
+        assert!(
+            all.len() >= 70,
+            "expected expanded catalog, got {}",
+            all.len()
+        );
+        for p in &all {
+            assert!(p.name.is_ascii(), "{} must be ASCII", p.name);
+            assert!(
+                p.description.is_ascii(),
+                "{} description must be ASCII",
+                p.name
+            );
         }
     }
 

@@ -47,6 +47,21 @@ pub enum UpdateError {
     Zip(String),
     #[error("release archive did not contain expected binaries (argbfy)")]
     MissingBinaries,
+    #[error(
+        "ARGBfy runs from an AppImage ({0}). An AppImage cannot replace itself. \
+         Download the new .AppImage from {REPO_URL}/releases."
+    )]
+    AppImageManaged(String),
+    #[error(
+        "The system package manager owns {0}. Use your package manager to upgrade ARGBfy, \
+         or install the new .deb or .rpm from {REPO_URL}/releases."
+    )]
+    PackageManaged(String),
+    #[error(
+        "ARGBfy cannot write to the install directory {0}. Run the upgrade with write \
+         permission for this directory, or download the release from {REPO_URL}/releases."
+    )]
+    InstallDirNotWritable(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -171,6 +186,21 @@ pub struct UpgradeReport {
     pub notes: Vec<String>,
 }
 
+/// Map a Rust `std::env::consts::ARCH` value (or a `uname -m` style name) to the
+/// architecture token used in release asset names
+/// (`argbfy-linux-<arch>.tar.gz`, `argbfy-windows-<arch>.zip`).
+///
+/// 32-bit ARM hard-float builds ship as `armv7` and 32-bit x86 builds ship as `i686`.
+pub fn release_arch_token(arch: &str) -> &str {
+    match arch {
+        "arm" | "armv7" | "armv7l" | "armv7hl" | "armhf" => "armv7",
+        "x86" | "i386" | "i586" | "i686" => "i686",
+        "arm64" => "aarch64",
+        "amd64" | "x64" => "x86_64",
+        other => other,
+    }
+}
+
 /// Select the best matching archive (.tar.gz on Linux, .zip on Windows) and optional
 /// SHA-256 checksum asset for (os, arch).
 pub fn select_assets(
@@ -178,11 +208,14 @@ pub fn select_assets(
     os: &str,
     arch: &str,
 ) -> (Option<ReleaseAsset>, Option<ReleaseAsset>) {
+    let arch = release_arch_token(arch);
     let target_triple = match (os, arch) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("linux", "armv7") => "armv7-unknown-linux-gnueabihf",
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
         ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("windows", "i686") => "i686-pc-windows-msvc",
         _ => "",
     };
     let expected_ext = if os == "windows" { ".zip" } else { ".tar.gz" };
@@ -204,9 +237,11 @@ pub fn select_assets(
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(&exact_sha))
             .or_else(|| {
+                // Only a combined manifest is a valid fallback. A per-file ".sha256" asset of a
+                // different archive would always fail verification.
                 assets.iter().find(|a| {
                     let n = a.name.to_ascii_uppercase();
-                    n == "SHA256SUMS" || n == "SHA256SUMS.TXT" || n.ends_with(".SHA256")
+                    n == "SHA256SUMS" || n == "SHA256SUMS.TXT"
                 })
             })
             .cloned()
@@ -476,7 +511,9 @@ pub fn extract_and_install_zip_binaries(zip_bytes: &[u8], dest_dir: &Path) -> Re
     Ok(installed)
 }
 
-/// Default install directory (~/.local/bin on Unix, %LOCALAPPDATA%\ARGBfy\bin on Windows).
+/// Legacy per-user install directory (~/.local/bin on Unix, %LOCALAPPDATA%\ARGBfy\bin on
+/// Windows). The upgrader no longer installs here blindly; it replaces the binaries next to
+/// the running executable (see [`decide_install_dir`]).
 pub fn default_install_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -494,16 +531,117 @@ pub fn default_install_dir() -> PathBuf {
     }
 }
 
-/// Download, verify (if checksum asset present), atomically install into default_install_dir,
-/// and restart argbfy.service when active on Linux.
+/// Directories owned by a system package manager (dpkg/rpm/pacman), Nix, Snap or Flatpak.
+/// Overwriting binaries here would desync the package database or is impossible anyway.
+const PACKAGE_MANAGED_DIRS: &[&str] = &[
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/usr/share",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/nix/store",
+    "/snap",
+    "/var/lib/flatpak",
+    "/app",
+];
+
+/// True when `dir` lives inside a package-manager-owned directory tree.
+pub fn is_package_managed_dir(dir: &Path) -> bool {
+    PACKAGE_MANAGED_DIRS
+        .iter()
+        .any(|root| dir.starts_with(Path::new(root)))
+}
+
+/// Strip the " (deleted)" suffix Linux appends to `/proc/self/exe` after the running binary
+/// was replaced on disk.
+fn strip_deleted_suffix(exe: &Path) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => exe.to_path_buf(),
+    }
+}
+
+/// Decide where `argbfy upgrade` should write the new binaries.
+///
+/// Pure function so the policy is unit-testable:
+/// - `exe` is the (symlink-resolved) path of the running executable.
+/// - `appimage` is the value of `$APPIMAGE`, set by the AppImage runtime.
+/// - `dir_writable` says whether the executable's directory accepts new files.
+///
+/// The binaries are replaced in place next to the running executable so the version that
+/// actually runs (and that the systemd unit / autostart entry points at) gets upgraded.
+/// AppImages and package-managed installs are refused with an actionable message instead
+/// of silently writing a second copy somewhere that never runs.
+pub fn decide_install_dir(
+    exe: &Path,
+    appimage: Option<&str>,
+    dir_writable: bool,
+) -> Result<PathBuf> {
+    if let Some(image) = appimage.map(str::trim).filter(|s| !s.is_empty()) {
+        return Err(UpdateError::AppImageManaged(image.to_string()));
+    }
+    let exe = strip_deleted_suffix(exe);
+    let dir = exe
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| UpdateError::InstallDirNotWritable(exe.display().to_string()))?;
+    if is_package_managed_dir(dir) {
+        return Err(UpdateError::PackageManaged(exe.display().to_string()));
+    }
+    if !dir_writable {
+        return Err(UpdateError::InstallDirNotWritable(
+            dir.display().to_string(),
+        ));
+    }
+    Ok(dir.to_path_buf())
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".argbfy-write-test.{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolve the install directory for the running process (see [`decide_install_dir`]).
+pub fn current_install_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    // Resolve symlinks (e.g. ~/.local/bin/argbfy -> /opt/argbfy/argbfy) so the real file
+    // is replaced. Windows canonicalize adds a \\?\ prefix, which is unnecessary there.
+    #[cfg(unix)]
+    let exe = std::fs::canonicalize(strip_deleted_suffix(&exe)).unwrap_or(exe);
+    let appimage = std::env::var("APPIMAGE").ok();
+    let writable = strip_deleted_suffix(&exe)
+        .parent()
+        .map(dir_is_writable)
+        .unwrap_or(false);
+    decide_install_dir(&exe, appimage.as_deref(), writable)
+}
+
+/// Download, verify (if checksum asset present), atomically replace the binaries next to the
+/// running executable, and restart argbfy.service when active on Linux.
 pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     let asset = info
         .archive_asset
         .as_ref()
         .ok_or_else(|| UpdateError::NoCompatibleAsset {
             os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
+            arch: release_arch_token(std::env::consts::ARCH).to_string(),
         })?;
+
+    // Decide the destination before downloading anything so AppImage / package-managed
+    // installs fail fast with an actionable message.
+    let install_dir = current_install_dir()?;
 
     let archive_bytes = download_bytes(&asset.browser_download_url)?;
     let mut checksum_verified = false;
@@ -519,7 +657,6 @@ pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
         notes.push("No SHA256SUMS asset attached to release; skipped checksum check".into());
     }
 
-    let install_dir = default_install_dir();
     let lower = asset.name.to_ascii_lowercase();
     let installed_binaries = if lower.ends_with(".tar.gz") {
         extract_and_install_binaries(&archive_bytes, &install_dir)?
@@ -528,6 +665,7 @@ pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     } else {
         return Err(UpdateError::UnsupportedArchive(asset.name.clone()));
     };
+    notes.push(format!("Installed into {}", install_dir.display()));
 
     let service_restarted = restart_user_service();
     if service_restarted {
@@ -649,6 +787,119 @@ mod tests {
         assert!(matches!(
             evaluate_release(&same, release, "linux", "x86_64").unwrap(),
             UpdateCheckOutcome::UpToDate { .. }
+        ));
+    }
+
+    #[test]
+    fn maps_std_arch_to_release_asset_tokens() {
+        assert_eq!(release_arch_token("x86_64"), "x86_64");
+        assert_eq!(release_arch_token("aarch64"), "aarch64");
+        assert_eq!(release_arch_token("arm"), "armv7");
+        assert_eq!(release_arch_token("armv7l"), "armv7");
+        assert_eq!(release_arch_token("x86"), "i686");
+        assert_eq!(release_arch_token("i686"), "i686");
+        assert_eq!(release_arch_token("riscv64"), "riscv64");
+        assert!(!release_arch_token(std::env::consts::ARCH).is_empty());
+    }
+
+    #[test]
+    fn selects_armv7_and_i686_assets_from_std_arch_names() {
+        let names = [
+            "argbfy-linux-x86_64.tar.gz",
+            "argbfy-linux-aarch64.tar.gz",
+            "argbfy-linux-armv7.tar.gz",
+            "argbfy-1.2.0-linux-armv7.AppImage",
+            "argbfy-windows-x86_64.zip",
+            "argbfy-windows-aarch64.zip",
+            "argbfy-windows-i686.zip",
+            "argbfy-linux-armv7.tar.gz.sha256",
+            "SHA256SUMS.txt",
+        ];
+        let assets: Vec<ReleaseAsset> = names
+            .iter()
+            .map(|n| ReleaseAsset {
+                name: (*n).into(),
+                browser_download_url: format!("https://example.invalid/{n}"),
+                size: 1,
+            })
+            .collect();
+
+        let (arc, sum) = select_assets(&assets, "linux", "arm");
+        assert_eq!(arc.unwrap().name, "argbfy-linux-armv7.tar.gz");
+        assert_eq!(sum.unwrap().name, "argbfy-linux-armv7.tar.gz.sha256");
+
+        let (arc, sum) = select_assets(&assets, "windows", "x86");
+        assert_eq!(arc.unwrap().name, "argbfy-windows-i686.zip");
+        assert_eq!(sum.unwrap().name, "SHA256SUMS.txt");
+
+        // 64-bit targets must never pick a 32-bit archive.
+        let (arc, _) = select_assets(&assets, "linux", "aarch64");
+        assert_eq!(arc.unwrap().name, "argbfy-linux-aarch64.tar.gz");
+        let (arc, _) = select_assets(&assets, "windows", "x86_64");
+        assert_eq!(arc.unwrap().name, "argbfy-windows-x86_64.zip");
+
+        // No Linux i686 build is published: expect no asset, not a wrong one.
+        let (arc, sum) = select_assets(&assets, "linux", "x86");
+        assert!(arc.is_none() && sum.is_none());
+    }
+
+    #[test]
+    fn install_dir_replaces_binaries_next_to_running_exe() {
+        for (exe, dir) in [
+            ("/home/user/.local/bin/argbfy", "/home/user/.local/bin"),
+            ("/usr/local/bin/argbfy", "/usr/local/bin"),
+            ("/opt/argbfy/argbfy-gui", "/opt/argbfy"),
+            // Linux reports a replaced running binary as "<path> (deleted)".
+            ("/home/user/bin/argbfy (deleted)", "/home/user/bin"),
+        ] {
+            assert_eq!(
+                decide_install_dir(Path::new(exe), None, true).unwrap(),
+                PathBuf::from(dir)
+            );
+        }
+        // An empty $APPIMAGE is not an AppImage.
+        assert!(decide_install_dir(Path::new("/opt/argbfy/argbfy"), Some(""), true).is_ok());
+    }
+
+    #[test]
+    fn install_dir_refuses_package_managed_paths() {
+        for exe in [
+            "/usr/bin/argbfy",
+            "/usr/lib/argbfy/argbfy",
+            "/bin/argbfy",
+            "/nix/store/abc-argbfy-1.0.0/bin/argbfy",
+            "/snap/argbfy/12/bin/argbfy",
+        ] {
+            // Refused even as root, when the directory is writable.
+            assert!(
+                matches!(
+                    decide_install_dir(Path::new(exe), None, true),
+                    Err(UpdateError::PackageManaged(_))
+                ),
+                "{exe} should be treated as package-managed"
+            );
+        }
+        assert!(!is_package_managed_dir(Path::new("/usr/binx")));
+        assert!(!is_package_managed_dir(Path::new("/usr/local/bin")));
+    }
+
+    #[test]
+    fn install_dir_refuses_appimage_and_unwritable_dirs() {
+        let err = decide_install_dir(
+            Path::new("/tmp/.mount_argbfyXYZ/usr/bin/argbfy"),
+            Some("/home/user/Apps/argbfy-1.1.2-linux-x86_64.AppImage"),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, UpdateError::AppImageManaged(ref p) if p.ends_with(".AppImage")));
+
+        assert!(matches!(
+            decide_install_dir(Path::new("/srv/tools/argbfy"), None, false),
+            Err(UpdateError::InstallDirNotWritable(_))
+        ));
+        assert!(matches!(
+            decide_install_dir(Path::new("argbfy"), None, true),
+            Err(UpdateError::InstallDirNotWritable(_))
         ));
     }
 

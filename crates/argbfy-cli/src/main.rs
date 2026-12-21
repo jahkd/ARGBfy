@@ -4,6 +4,7 @@ use argbfy_core::color::{scale_colors, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
 use argbfy_core::controller::{DeviceSnapshot, RgbController};
 use argbfy_core::drivers::DriverRegistry;
+use argbfy_core::hotplug::{ResourceWatcher, WatchTransports};
 use argbfy_core::ipc::{send_request, DaemonRequest, DaemonResponse};
 use argbfy_core::profile::{
     find_profile, group_profiles, init_profiles, list_profiles, save_profile_to, ProfileCategory,
@@ -12,6 +13,7 @@ use argbfy_core::profile::{
 use argbfy_core::transport::HidApiTransport;
 use argbfy_core::updater::{check_for_updates, install_update, UpdateCheckOutcome};
 use clap::{Parser, Subcommand};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(not(unix))]
 use std::net::TcpListener;
@@ -30,15 +32,15 @@ use std::time::{Duration, Instant};
     about = "Multi-vendor RGB/ARGB controller for Linux and Windows"
 )]
 struct Cli {
-    /// Bypass a running argbfy daemon and open HID devices directly.
+    /// Do not use the argbfy daemon. Open the HID devices directly.
     #[arg(long, global = true)]
     direct: bool,
 
-    /// Custom Unix domain socket path for daemon communication.
+    /// Use this Unix domain socket path to connect to the daemon.
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
-    /// Additional WLED HTTP endpoint (e.g. 192.168.1.50 or http://wled.local).
+    /// Add a WLED HTTP endpoint (for example 192.168.1.50 or http://wled.local).
     #[arg(long = "wled", global = true)]
     wled_hosts: Vec<String>,
 
@@ -50,18 +52,18 @@ struct Cli {
 enum Command {
     /// Detect and list all connected RGB/ARGB controllers.
     List {
-        /// Output machine-readable JSON.
+        /// Print the output as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Show detailed zones, modes, and firmware info for one controller.
+    /// Show the zones, modes, and firmware data of one controller.
     Info {
         /// Controller index from 'argbfy list'.
         device: usize,
     },
     /// Apply a saved or built-in profile with optional luminosity scaling.
     Apply {
-        /// Profile name (e.g. "Dark Zero", cyberpunk, motherboard-default).
+        /// Profile name (for example "Dark Zero", cyberpunk, motherboard-default).
         profile: String,
         /// Luminosity percentage (0-100).
         #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=100))]
@@ -69,11 +71,11 @@ enum Command {
         /// Use linear RGB scaling instead of perceptual gamma 2.2.
         #[arg(long)]
         linear: bool,
-        /// Target a single controller index (default: all controllers).
+        /// Change only the controller with this index (default: all controllers).
         #[arg(short, long)]
         device: Option<usize>,
     },
-    /// Scale a profile to a specific luminosity (0-100%) and optionally save it as a new profile.
+    /// Scale a profile to a luminosity (0-100%). You can save the result as a new profile.
     Lum {
         /// Source profile name.
         profile: String,
@@ -83,16 +85,16 @@ enum Command {
         /// Use linear RGB scaling instead of perceptual gamma 2.2.
         #[arg(long)]
         linear: bool,
-        /// Save the luminosity-scaled profile under a new name.
+        /// Save the scaled profile with this new name.
         #[arg(long)]
         save: Option<String>,
-        /// Target a single controller index (default: all controllers).
+        /// Change only the controller with this index (default: all controllers).
         #[arg(short, long)]
         device: Option<usize>,
     },
     /// Set a solid hex color (#RRGGBB) with optional luminosity scaling.
     Color {
-        /// Hex color, e.g. "#FF00AA" or "00D4FF".
+        /// Hex color, for example "#FF00AA" or "00D4FF".
         hex: String,
         /// Luminosity percentage (0-100).
         #[arg(short, long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
@@ -100,28 +102,28 @@ enum Command {
         /// Use linear RGB scaling instead of perceptual gamma 2.2.
         #[arg(long)]
         linear: bool,
-        /// Target a single controller index (default: all controllers).
+        /// Change only the controller with this index (default: all controllers).
         #[arg(short, long)]
         device: Option<usize>,
-        /// Target a single zone index on the device.
+        /// Change only the zone with this index on the controller.
         #[arg(short, long)]
         zone: Option<usize>,
     },
-    /// Switch controller(s) to a native hardware effect mode (e.g. Rainbow, Breathing, Spectrum Cycle).
+    /// Set a native hardware effect mode on the controller(s) (for example Rainbow, Breathing, Spectrum Cycle).
     Mode {
         /// Hardware mode name (case-insensitive).
         mode: String,
-        /// Optional hex color for color-capable modes (e.g. Breathing).
+        /// Hex color for modes that accept a color (for example Breathing). Optional.
         #[arg(short, long)]
         color: Option<String>,
         /// Luminosity percentage (0-100).
         #[arg(short, long, value_parser = clap::value_parser!(u8).range(0..=100))]
         luminosity: Option<u8>,
-        /// Target a single controller index (default: all controllers).
+        /// Change only the controller with this index (default: all controllers).
         #[arg(short, long)]
         device: Option<usize>,
     },
-    /// Manage controller zones (e.g. resize ARGB headers).
+    /// Manage controller zones (for example, resize ARGB headers).
     Zone {
         #[command(subcommand)]
         action: ZoneAction,
@@ -133,13 +135,13 @@ enum Command {
     },
     /// List profiles grouped by category (same as 'argbfy profile list').
     Profiles {
-        /// Show only one category (e.g. essentials, solids, ambient, neon, nature, hardware, custom).
+        /// Show only one category (for example essentials, solids, ambient, neon, nature, hardware, custom).
         #[arg(short, long)]
         category: Option<String>,
     },
     /// Run the local daemon that holds HID handles for CLI, GUI, and tray clients.
     Daemon {
-        /// Apply this profile automatically on daemon startup.
+        /// Apply this profile when the daemon starts.
         #[arg(short, long)]
         profile: Option<String>,
     },
@@ -151,12 +153,12 @@ enum Command {
     Systemd,
     /// Show ARGBfy version, git commit hash, and build date.
     Version,
-    /// Check GitHub Releases and interactively upgrade ARGBfy binaries.
+    /// Check GitHub Releases. Upgrade the ARGBfy binaries after you confirm.
     Upgrade {
-        /// Only check whether a newer release is available without downloading.
+        /// Only check for a newer release. Do not download it.
         #[arg(long)]
         check: bool,
-        /// Skip the interactive confirmation prompt and install immediately.
+        /// Do not ask for confirmation. Install the update immediately.
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -164,7 +166,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ZoneAction {
-    /// Resize a configurable zone (e.g. ARGB header) and persist it to config.toml.
+    /// Resize a configurable zone (for example an ARGB header). Save the size to config.toml.
     Resize {
         /// Controller index.
         device: usize,
@@ -179,13 +181,13 @@ enum ZoneAction {
 enum ProfileAction {
     /// List all available profiles (saved + built-in), grouped by category.
     List {
-        /// Show only one category (e.g. essentials, solids, ambient, neon, nature, hardware, custom).
+        /// Show only one category (for example essentials, solids, ambient, neon, nature, hardware, custom).
         #[arg(short, long)]
         category: Option<String>,
     },
-    /// Install missing built-in profiles into ~/.config/argbfy/profiles/ and backfill categories.
+    /// Install missing built-in profiles into ~/.config/argbfy/profiles/. Add missing categories to existing profiles.
     Init {
-        /// Bake a default luminosity percentage (0-100) into generated profiles.
+        /// Write this luminosity percentage (0-100) into the generated profiles.
         #[arg(short, long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
         luminosity: u8,
         /// Use linear scaling when luminosity < 100.
@@ -195,7 +197,7 @@ enum ProfileAction {
         #[arg(short, long)]
         force: bool,
     },
-    /// Show JSON definition for a profile.
+    /// Show the JSON definition of a profile.
     Show {
         /// Profile name.
         name: String,
@@ -204,6 +206,16 @@ enum ProfileAction {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // `argbfy drivers | head` must stop quietly, not panic on EPIPE. The daemon
+    // keeps Rust's default (ignore SIGPIPE): a client that disconnects during a
+    // reply must not stop the daemon.
+    #[cfg(unix)]
+    if !matches!(cli.command, Command::Daemon { .. }) {
+        // SAFETY: called once at startup before any other thread exists.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -566,7 +578,7 @@ fn detect_snapshots(config: &AppConfig) -> Result<Vec<DeviceSnapshot>, String> {
 
 fn target_indices(len: usize, device: Option<usize>) -> Result<Vec<usize>, String> {
     if len == 0 {
-        return Err("no supported RGB/ARGB controllers detected".to_string());
+        return Err("ARGBfy found no supported RGB/ARGB controllers".to_string());
     }
     match device {
         Some(idx) if idx < len => Ok(vec![idx]),
@@ -708,10 +720,14 @@ fn resize_and_persist(
         .ok_or_else(|| format!("device index {device} not found"))?;
     ctrl.resize_zone(zone, count).map_err(|e| e.to_string())?;
     let key = ctrl.info().config_key();
-    let zcount = ctrl.zones().len();
+    let sizes: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
     let zname = ctrl.zones()[zone].name.clone();
-    config.set_zone_size(&key, zone, zcount, count);
-    config.save().map_err(|e| e.to_string())?;
+    // Re-read from disk so settings saved by the GUI since the daemon started
+    // are not overwritten with this process's stale copy.
+    let mut on_disk = AppConfig::load();
+    on_disk.set_zone_size(&key, zone, &sizes, count);
+    on_disk.save().map_err(|e| e.to_string())?;
+    config.zone_sizes = on_disk.zone_sizes;
     Ok(format!(
         "Resized [{device}] {} zone {zone} ('{zname}') to {count} LEDs (saved to {})",
         ctrl.info().name,
@@ -814,6 +830,8 @@ struct SoftwareAnimator {
     luminosity: Arc<AtomicU8>,
     linear_curve: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// Controllers that the running animation drives.
+    devices: Vec<usize>,
 }
 
 impl SoftwareAnimator {
@@ -823,6 +841,7 @@ impl SoftwareAnimator {
             luminosity: Arc::new(AtomicU8::new(100)),
             linear_curve: Arc::new(AtomicBool::new(false)),
             handle: None,
+            devices: Vec::new(),
         }
     }
 
@@ -850,9 +869,11 @@ impl SoftwareAnimator {
         curve: LuminosityCurve,
     ) {
         self.stop();
+        self.devices.clear();
         if targets.is_empty() {
             return;
         }
+        self.devices = targets.iter().map(|t| t.device).collect();
         self.set_level(luminosity, curve);
         let generation = self.generation.load(Ordering::SeqCst);
         let gen_flag = Arc::clone(&self.generation);
@@ -949,14 +970,18 @@ fn hardware_mode_of(action: &LastAction) -> Option<HardwareModeAction> {
     }
 }
 
-/// Controllers among the targets whose active hardware mode cannot be dimmed
-/// by hardware and can be rendered in software.
+/// Controllers among the targets that need a software animation:
+/// - the controller does not have the effect, but ARGBfy can render it
+///   (for example "Candle Flicker"), at any luminosity above 0, or
+/// - the controller has the effect but cannot dim it in hardware, and
+///   `dimmed` is true (luminosity between 1% and 99%).
 fn software_dim_targets(
     ctrls: &[Box<dyn RgbController>],
     mode: &str,
     color: Option<Rgb>,
     device: Option<usize>,
     zone: Option<usize>,
+    dimmed: bool,
 ) -> Vec<AnimTarget> {
     let mut out = Vec::new();
     for (i, ctrl) in ctrls.iter().enumerate() {
@@ -964,8 +989,19 @@ fn software_dim_targets(
             continue;
         }
         let Some(mi) = ctrl.find_mode(mode) else {
+            if argbfy_core::animation::is_renderable(mode) && ctrl.total_leds() > 0 {
+                out.push(AnimTarget {
+                    device: i,
+                    zone,
+                    mode: mode.to_string(),
+                    color,
+                });
+            }
             continue;
         };
+        if !dimmed {
+            continue;
+        }
         let m = &ctrl.modes()[mi];
         if m.name.eq_ignore_ascii_case("off") || m.name.eq_ignore_ascii_case("direct") {
             continue;
@@ -1027,17 +1063,46 @@ fn run_daemon(
     initial_config: &AppConfig,
     startup_profile: Option<&str>,
 ) -> Result<(), String> {
+    // Never steal the socket (and the HID handles) from a live daemon. A daemon
+    // that is still detecting accepts connections but may not answer yet.
+    if socket_in_use(socket_path) {
+        return Err(format!(
+            "another argbfy daemon is already running on {}",
+            socket_path.display()
+        ));
+    }
     #[cfg(unix)]
     if socket_path.exists() {
-        #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path);
     }
+    // Bind before detection, so a second daemon fails here before it opens any
+    // device, and clients can connect while detection runs.
+    #[cfg(unix)]
+    let listener = UnixListener::bind(socket_path).map_err(|e| e.to_string())?;
+    #[cfg(not(unix))]
+    let listener =
+        TcpListener::bind(("127.0.0.1", argbfy_core::ipc::DEFAULT_TCP_PORT)).map_err(|e| {
+            format!(
+                "cannot listen on 127.0.0.1:{}: {e}. Another daemon may run.",
+                argbfy_core::ipc::DEFAULT_TCP_PORT
+            )
+        })?;
     let mut config = initial_config.clone();
     // Install newly added built-in profiles and backfill legacy categories.
     if let Err(e) = argbfy_core::profile::sync_builtin_profiles() {
         eprintln!("warning: could not sync built-in profiles: {e}");
     }
     let shared_ctrls: SharedControllers = Arc::new(Mutex::new(detect_direct(&config)?));
+    let registry = DriverRegistry::new();
+    let watch_probes = WatchTransportsOwned::new();
+    let mut watcher = ResourceWatcher::new();
+    record_watch_baseline(
+        &mut watcher,
+        watch_probes.as_ref(),
+        &registry,
+        &config,
+        &shared_ctrls,
+    );
     let mut animator = SoftwareAnimator::new();
     if config.openrgb_sdk_server {
         match argbfy_core::openrgb_sdk::spawn_sdk_server(
@@ -1065,6 +1130,7 @@ fn run_daemon(
         .or_else(|| config.startup_profile.clone());
     let startup_profile = startup_owned.as_deref();
     let mut active_profile: Option<String> = None;
+    let mut last_device_key: Option<String> = None;
     let mut active_luminosity: u8 = config.default_luminosity.min(100);
     let mut last_action: Option<LastAction> = startup_profile.map(|p| LastAction::Profile {
         profile: p.to_string(),
@@ -1089,11 +1155,6 @@ fn run_daemon(
         }
     }
 
-    #[cfg(unix)]
-    let listener = UnixListener::bind(socket_path).map_err(|e| e.to_string())?;
-    #[cfg(not(unix))]
-    let listener = TcpListener::bind(("127.0.0.1", argbfy_core::ipc::DEFAULT_TCP_PORT))
-        .map_err(|e| e.to_string())?;
     if active_profile.is_some() {
         if let Some(action) = last_action.clone() {
             reconcile_animator(
@@ -1106,21 +1167,79 @@ fn run_daemon(
         }
     }
 
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[daemon] accept error: {e}");
-                continue;
+    // Accept on a helper thread so the main loop can also watch for hotplug,
+    // late permission grants (logind uaccess after login) and resume.
+    let (conn_tx, conn_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("argbfy-ipc-accept".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(s) => {
+                        // Read the request on its own thread, so a client that
+                        // connects and sends nothing never delays other clients.
+                        let tx = conn_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("argbfy-ipc-read".into())
+                            .spawn(move || {
+                                let _ = s.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+                                let _ = s.set_write_timeout(Some(CLIENT_READ_TIMEOUT));
+                                let mut line = String::new();
+                                let ok = {
+                                    use std::io::Read;
+                                    let limited = (&s).take(MAX_REQUEST_BYTES);
+                                    BufReader::new(limited).read_line(&mut line).is_ok()
+                                };
+                                if ok && !line.trim().is_empty() {
+                                    let _ = tx.send((s, line));
+                                }
+                            });
+                    }
+                    Err(e) => {
+                        eprintln!("[daemon] accept error: {e}");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
             }
-        };
-        let mut line = String::new();
-        {
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                continue;
+        })
+        .map_err(|e| format!("cannot start IPC accept thread: {e}"))?;
+
+    let mut last_watch = Instant::now();
+    loop {
+        if last_watch.elapsed() >= WATCH_INTERVAL {
+            last_watch = Instant::now();
+            if let Some(probes) = watch_probes.as_ref() {
+                if let Some(reason) = watcher.poll(&registry, &probes.borrow(), &config) {
+                    println!("[daemon] rescanning controllers: {reason}");
+                    let ok = rescan_and_replay(
+                        &shared_ctrls,
+                        &config,
+                        &mut animator,
+                        &mut last_action,
+                        last_device_key.as_deref(),
+                        active_luminosity,
+                        &mut active_profile,
+                    );
+                    if ok {
+                        record_watch_baseline(
+                            &mut watcher,
+                            watch_probes.as_ref(),
+                            &registry,
+                            &config,
+                            &shared_ctrls,
+                        );
+                    } else {
+                        watcher.invalidate();
+                    }
+                }
             }
         }
+        let wait = WATCH_INTERVAL.saturating_sub(last_watch.elapsed());
+        let (mut stream, line) = match conn_rx.recv_timeout(wait.max(Duration::from_millis(10))) {
+            Ok(conn) => conn,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let req: DaemonRequest = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
@@ -1135,16 +1254,27 @@ fn run_daemon(
         };
 
         let mut should_exit = false;
+        let mut reload_rebaseline = false;
         let changes_lighting = !matches!(
             req,
             DaemonRequest::Ping | DaemonRequest::List | DaemonRequest::Status
         );
         // Brightness-only changes while software dimming runs are applied atomically
         // so the animation keeps running without a restart.
+        // Only when the animation drives every controller of the last action.
+        // Otherwise controllers that dim in hardware would keep the old level.
+        let animation_covers_action = animator.handle.is_some()
+            && last_action.as_ref().is_some_and(|a| {
+                let n = lock_ctrls(&shared_ctrls).len();
+                match action_device(a) {
+                    Some(d) => animator.devices.contains(&d),
+                    None => (0..n).all(|i| animator.devices.contains(&i)),
+                }
+            });
         let live_level_update = matches!(
             req,
             DaemonRequest::SetLuminosity { luminosity, .. }
-                if animator.handle.is_some() && luminosity > 0 && luminosity < 100
+                if animation_covers_action && luminosity > 0 && luminosity < 100
         );
         if changes_lighting && !live_level_update {
             animator.stop();
@@ -1262,78 +1392,15 @@ fn run_daemon(
                 animator.set_level(lum, curve);
                 active_luminosity = lum;
                 DaemonResponse::Ok {
-                    message: format!("Luminosity set to {lum}% (software dimming)"),
+                    message: format!("Set luminosity to {lum}% (software dimming)"),
                     warnings: Vec::new(),
                 }
             }
             DaemonRequest::SetLuminosity { luminosity, curve } => {
                 let lum = luminosity.min(100);
                 config.luminosity_curve = curve;
-                let result: Result<(String, Vec<String>), String> = match last_action.clone() {
-                    Some(LastAction::Profile {
-                        profile,
-                        device,
-                        zone,
-                        ..
-                    }) => match (device, zone) {
-                        (Some(d), Some(z)) => apply_profile_to_zone(
-                            &mut ctrls_guard[..],
-                            &profile,
-                            Some(lum),
-                            curve,
-                            d,
-                            z,
-                        ),
-                        _ => apply_profile_to_controllers(
-                            &mut ctrls_guard[..],
-                            &profile,
-                            Some(lum),
-                            curve,
-                            device,
-                        ),
-                    },
-                    Some(LastAction::Color {
-                        color,
-                        device,
-                        zone,
-                        ..
-                    }) => apply_color_to_controllers(
-                        &mut ctrls_guard[..],
-                        color,
-                        lum,
-                        curve,
-                        device,
-                        zone,
-                    )
-                    .map(|m| (m, Vec::new())),
-                    Some(LastAction::Gradient {
-                        palette,
-                        cycle_leds,
-                        device,
-                        zone,
-                        ..
-                    }) => apply_gradient_to_controllers(
-                        &mut ctrls_guard[..],
-                        &palette,
-                        cycle_leds,
-                        lum,
-                        curve,
-                        device,
-                        zone,
-                    )
-                    .map(|m| (m, Vec::new())),
-                    Some(LastAction::Mode {
-                        mode,
-                        color,
-                        device,
-                    }) => apply_mode_to_controllers(
-                        &mut ctrls_guard[..],
-                        &mode,
-                        color,
-                        Some(lum),
-                        curve,
-                        device,
-                    ),
+                let result: Result<(String, Vec<String>), String> = match last_action.as_ref() {
+                    Some(action) => replay_action(&mut ctrls_guard[..], action, lum, curve),
                     None => {
                         let name = config
                             .startup_profile
@@ -1365,9 +1432,29 @@ fn run_daemon(
                 match detect_direct(&config) {
                     Ok(fresh) => {
                         *ctrls_guard = fresh;
+                        let mut warnings = Vec::new();
+                        let present = last_action.as_mut().is_none_or(|a| {
+                            remap_action(a, last_device_key.as_deref(), &ctrls_guard)
+                        });
+                        if !present {
+                            warnings.push(
+                                "the controller of the last action is not connected".to_string(),
+                            );
+                        }
+                        if let Some(action) = last_action.as_ref().filter(|_| present) {
+                            if let Err(e) = replay_action(
+                                &mut ctrls_guard[..],
+                                action,
+                                active_luminosity,
+                                config.luminosity_curve,
+                            ) {
+                                warnings.push(format!("could not re-apply lighting: {e}"));
+                            }
+                        }
+                        reload_rebaseline = true;
                         DaemonResponse::Ok {
                             message: format!("Reloaded {} controller(s)", ctrls_guard.len()),
-                            warnings: Vec::new(),
+                            warnings,
                         }
                     }
                     Err(message) => DaemonResponse::Error { message },
@@ -1446,12 +1533,28 @@ fn run_daemon(
             DaemonRequest::Shutdown => {
                 should_exit = true;
                 DaemonResponse::Ok {
-                    message: "daemon shutting down".to_string(),
+                    message: "The daemon stops now.".to_string(),
                     warnings: Vec::new(),
                 }
             }
         };
+        // Remember which controller a device-scoped action used, by a key that
+        // survives a rescan (indices and hidraw paths can change).
+        if let Some(d) = last_action.as_ref().and_then(action_device) {
+            if let Some(c) = ctrls_guard.get(d) {
+                last_device_key = Some(c.info().config_key());
+            }
+        }
         drop(ctrls_guard);
+        if reload_rebaseline {
+            record_watch_baseline(
+                &mut watcher,
+                watch_probes.as_ref(),
+                &registry,
+                &config,
+                &shared_ctrls,
+            );
+        }
         if changes_lighting && !should_exit && !live_level_update {
             reconcile_animator(
                 &mut animator,
@@ -1483,6 +1586,212 @@ fn run_daemon(
     Ok(())
 }
 
+/// Re-apply a lighting action at the given luminosity (used by SetLuminosity and
+/// after the controller list is rebuilt by hotplug, permission or resume events).
+fn replay_action(
+    ctrls: &mut [Box<dyn RgbController>],
+    action: &LastAction,
+    lum: u8,
+    curve: LuminosityCurve,
+) -> Result<(String, Vec<String>), String> {
+    match action.clone() {
+        LastAction::Profile {
+            profile,
+            device,
+            zone,
+        } => match (device, zone) {
+            (Some(d), Some(z)) => apply_profile_to_zone(ctrls, &profile, Some(lum), curve, d, z),
+            _ => apply_profile_to_controllers(ctrls, &profile, Some(lum), curve, device),
+        },
+        LastAction::Color {
+            color,
+            device,
+            zone,
+        } => apply_color_to_controllers(ctrls, color, lum, curve, device, zone)
+            .map(|m| (m, Vec::new())),
+        LastAction::Gradient {
+            palette,
+            cycle_leds,
+            device,
+            zone,
+        } => apply_gradient_to_controllers(ctrls, &palette, cycle_leds, lum, curve, device, zone)
+            .map(|m| (m, Vec::new())),
+        LastAction::Mode {
+            mode,
+            color,
+            device,
+        } => apply_mode_to_controllers(ctrls, &mode, color, Some(lum), curve, device),
+    }
+}
+
+/// How often the daemon checks for hotplug, permission and resume changes.
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// A client that connects but sends nothing must not stall the daemon.
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest request line the daemon reads (a gradient with many stops is far smaller).
+const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+
+/// Probing transports for the hotplug watcher (separate from controller handles).
+struct WatchTransportsOwned {
+    hid: HidApiTransport,
+    smbus: Box<dyn argbfy_core::transport::SmbusTransport>,
+    sysfs: argbfy_core::transport::LinuxSysfsTransport,
+}
+
+impl WatchTransportsOwned {
+    fn new() -> Option<Self> {
+        Some(Self {
+            hid: HidApiTransport::new().ok()?,
+            smbus: argbfy_core::transport::default_smbus_transport(),
+            sysfs: argbfy_core::transport::LinuxSysfsTransport::new(),
+        })
+    }
+
+    fn borrow(&self) -> WatchTransports<'_> {
+        WatchTransports {
+            hid: &self.hid,
+            smbus: self.smbus.as_ref(),
+            sysfs: &self.sysfs,
+        }
+    }
+}
+
+fn held_locations(ctrls: &[Box<dyn RgbController>]) -> HashSet<String> {
+    ctrls.iter().map(|c| c.info().location.clone()).collect()
+}
+
+/// Record the watcher baseline for the controllers the daemon now holds and log
+/// devices that are present but cannot be opened yet.
+fn record_watch_baseline(
+    watcher: &mut ResourceWatcher,
+    probes: Option<&WatchTransportsOwned>,
+    registry: &DriverRegistry,
+    config: &AppConfig,
+    shared: &SharedControllers,
+) {
+    let Some(probes) = probes else {
+        return;
+    };
+    let held = held_locations(&lock_ctrls(shared));
+    watcher.record_scan(registry, &probes.borrow(), config, &held);
+    let waiting = watcher.inaccessible();
+    if !waiting.is_empty() {
+        eprintln!(
+            "[daemon] cannot open yet: {}. The daemon tries again every 2 seconds. If this continues, run 'argbfy udev'.",
+            waiting.join(", ")
+        );
+    }
+}
+
+/// Rebuild the controller list after a hotplug/permission/resume event and
+/// re-apply the last lighting so devices never stay on their firmware default.
+fn rescan_and_replay(
+    shared: &SharedControllers,
+    config: &AppConfig,
+    animator: &mut SoftwareAnimator,
+    last_action: &mut Option<LastAction>,
+    last_device_key: Option<&str>,
+    luminosity: u8,
+    active_profile: &mut Option<String>,
+) -> bool {
+    animator.stop();
+    {
+        let mut guard = lock_ctrls(shared);
+        // Release old handles before reopening the same device nodes.
+        drop(std::mem::take(&mut *guard));
+        match detect_direct(config) {
+            Ok(fresh) => *guard = fresh,
+            Err(e) => {
+                eprintln!("[daemon] rescan failed: {e}");
+                return false;
+            }
+        }
+        println!("[daemon] {} controller(s) after rescan", guard.len());
+        let Some(action) = last_action.as_mut() else {
+            return true;
+        };
+        if guard.is_empty() {
+            return true;
+        }
+        if !remap_action(action, last_device_key, &guard) {
+            println!("[daemon] the controller of the last action is not connected");
+            return true;
+        }
+        match replay_action(&mut guard[..], action, luminosity, config.luminosity_curve) {
+            Ok((msg, _)) => {
+                println!("[daemon] re-applied: {msg}");
+                if active_profile.is_none() {
+                    *active_profile = Some(action_label(action));
+                }
+            }
+            Err(e) => eprintln!("[daemon] could not re-apply lighting after rescan: {e}"),
+        }
+    }
+    reconcile_animator(
+        animator,
+        shared,
+        last_action.as_ref(),
+        luminosity,
+        config.luminosity_curve,
+    );
+    true
+}
+
+fn action_device(action: &LastAction) -> Option<usize> {
+    match action {
+        LastAction::Profile { device, .. }
+        | LastAction::Color { device, .. }
+        | LastAction::Gradient { device, .. }
+        | LastAction::Mode { device, .. } => *device,
+    }
+}
+
+/// Point a device-scoped action at the new index of its controller after a
+/// rescan. Returns false when that controller is not connected now.
+fn remap_action(
+    action: &mut LastAction,
+    device_key: Option<&str>,
+    ctrls: &[Box<dyn RgbController>],
+) -> bool {
+    if action_device(action).is_none() {
+        return true;
+    }
+    let Some(key) = device_key else {
+        return false;
+    };
+    let Some(idx) = ctrls.iter().position(|c| c.info().config_key() == key) else {
+        return false;
+    };
+    match action {
+        LastAction::Profile { device, .. }
+        | LastAction::Color { device, .. }
+        | LastAction::Gradient { device, .. }
+        | LastAction::Mode { device, .. } => *device = Some(idx),
+    }
+    true
+}
+
+/// True when something accepts connections on the daemon socket.
+fn socket_in_use(socket_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        argbfy_core::ipc::daemon_available(socket_path)
+    }
+}
+
+fn action_label(action: &LastAction) -> String {
+    match action {
+        LastAction::Profile { profile, .. } => profile.clone(),
+        LastAction::Color { color, .. } => format!("Color {color}"),
+        LastAction::Gradient { .. } => "Custom gradient".to_string(),
+        LastAction::Mode { mode, .. } => format!("Mode {mode}"),
+    }
+}
+
 /// Start, keep, or stop software dimming for the current lighting action.
 fn reconcile_animator(
     animator: &mut SoftwareAnimator,
@@ -1492,9 +1801,9 @@ fn reconcile_animator(
     curve: LuminosityCurve,
 ) {
     let targets = match action.and_then(hardware_mode_of) {
-        Some((mode, color, device, zone)) if luminosity > 0 && luminosity < 100 => {
+        Some((mode, color, device, zone)) if luminosity > 0 => {
             let guard = lock_ctrls(shared);
-            software_dim_targets(&guard, &mode, color, device, zone)
+            software_dim_targets(&guard, &mode, color, device, zone, luminosity < 100)
         }
         _ => Vec::new(),
     };
@@ -1540,7 +1849,7 @@ fn print_device_list(devices: &[DeviceSnapshot], json: bool) {
     }
     if devices.is_empty() {
         println!("No supported RGB/ARGB controllers detected.");
-        println!("Tip: run 'argbfy udev' to install Linux HID permissions or 'argbfy drivers' to view supported hardware.");
+        println!("Tip: To install Linux HID permissions, run 'argbfy udev'. To see the supported hardware, run 'argbfy drivers'.");
         return;
     }
     for d in devices {
@@ -1599,7 +1908,7 @@ fn run_upgrade(check_only: bool, assume_yes: bool) -> Result<(), String> {
     let outcome = check_for_updates().map_err(|e| e.to_string())?;
     match outcome {
         UpdateCheckOutcome::UpToDate { current, latest } => {
-            println!("ARGBfy is already up to date (current v{current}, latest v{latest}).");
+            println!("ARGBfy has the latest version (current v{current}, latest v{latest}).");
             Ok(())
         }
         UpdateCheckOutcome::UpdateAvailable(info) => {
@@ -1643,6 +1952,144 @@ fn run_upgrade(check_only: bool, assume_yes: bool) -> Result<(), String> {
                 println!("  * {note}");
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argbfy_core::drivers::asus_aura::AsusAuraController;
+    use argbfy_core::transport::{HidDeviceInfo, MockHidHandle};
+
+    fn mock_asus() -> Vec<Box<dyn RgbController>> {
+        let dev = HidDeviceInfo {
+            path: "/dev/hidraw4".into(),
+            vendor_id: 0x0B05,
+            product_id: 0x19AF,
+            serial_number: "T".into(),
+            manufacturer: "ASUS".into(),
+            product: "AURA LED Controller".into(),
+            interface_number: 2,
+            usage_page: 0xFF72,
+            usage: 0x00A1,
+        };
+        let ctrl = AsusAuraController::new(&dev, Box::new(MockHidHandle::new())).unwrap();
+        vec![Box::new(ctrl)]
+    }
+
+    #[test]
+    fn software_only_effect_is_animated_at_full_brightness() {
+        let ctrls = mock_asus();
+        assert!(ctrls[0].find_mode("Candle Flicker").is_none());
+        let t = software_dim_targets(&ctrls, "Candle Flicker", None, None, None, false);
+        assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn native_effect_stays_in_hardware_at_full_brightness() {
+        let ctrls = mock_asus();
+        assert!(software_dim_targets(&ctrls, "Rainbow", None, None, None, false).is_empty());
+        assert_eq!(
+            software_dim_targets(&ctrls, "Rainbow", None, None, None, true).len(),
+            1,
+            "Rainbow has no hardware brightness, so dimming renders it in software"
+        );
+    }
+
+    #[test]
+    fn unknown_effect_gets_no_target() {
+        let ctrls = mock_asus();
+        assert!(software_dim_targets(&ctrls, "No Such Effect", None, None, None, true).is_empty());
+    }
+
+    fn mock_asus_with_serial(serial: &str, path: &str) -> Box<dyn RgbController> {
+        let dev = HidDeviceInfo {
+            path: path.into(),
+            vendor_id: 0x0B05,
+            product_id: 0x19AF,
+            serial_number: serial.into(),
+            manufacturer: "ASUS".into(),
+            product: "AURA LED Controller".into(),
+            interface_number: 2,
+            usage_page: 0xFF72,
+            usage: 0x00A1,
+        };
+        Box::new(AsusAuraController::new(&dev, Box::new(MockHidHandle::new())).unwrap())
+    }
+
+    #[test]
+    fn device_scoped_action_follows_its_controller_after_rescan() {
+        let before = [
+            mock_asus_with_serial("A", "/dev/hidraw4"),
+            mock_asus_with_serial("B", "/dev/hidraw5"),
+        ];
+        let key = before[1].info().config_key();
+        let mut action = LastAction::Color {
+            color: Rgb::new(1, 2, 3),
+            device: Some(1),
+            zone: None,
+        };
+        // After the rescan, B comes first and has a new hidraw node.
+        let after = [
+            mock_asus_with_serial("B", "/dev/hidraw7"),
+            mock_asus_with_serial("A", "/dev/hidraw4"),
+        ];
+        assert!(remap_action(&mut action, Some(&key), &after));
+        assert_eq!(action_device(&action), Some(0));
+        // B is unplugged: the action is not applied to another controller.
+        let only_a = [mock_asus_with_serial("A", "/dev/hidraw4")];
+        assert!(!remap_action(&mut action, Some(&key), &only_a));
+    }
+
+    #[test]
+    fn software_effect_on_one_zone_writes_only_that_zone() {
+        let handle = MockHidHandle::new();
+        let dev = HidDeviceInfo {
+            path: "/dev/hidraw4".into(),
+            vendor_id: 0x0B05,
+            product_id: 0x19AF,
+            serial_number: "T".into(),
+            manufacturer: "ASUS".into(),
+            product: "AURA LED Controller".into(),
+            interface_number: 2,
+            usage_page: 0xFF72,
+            usage: 0x00A1,
+        };
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let prof = find_profile("Candle Flicker").unwrap();
+        let before = handle.recorded_writes().len();
+        prof.apply_to_zone(&mut ctrl, 2, Some(80), LuminosityCurve::Perceptual)
+            .unwrap();
+        let direct: Vec<Vec<u8>> = handle.recorded_writes()[before..]
+            .iter()
+            .filter(|p| p[1] == 0x40)
+            .cloned()
+            .collect();
+        assert!(!direct.is_empty());
+        // Zone 2 is ARGB header 2, direct channel 0x01.
+        assert!(direct.iter().all(|p| p[2] & 0x0F == 0x01));
+    }
+
+    #[test]
+    fn software_only_profiles_apply_without_error() {
+        let mut ctrls = mock_asus();
+        for name in [
+            "Candle Flicker",
+            "Fireplace",
+            "Heartbeat",
+            "Comet Cyan",
+            "Starfield",
+            "Police Lights",
+        ] {
+            apply_profile_to_controllers(
+                &mut ctrls,
+                name,
+                Some(60),
+                LuminosityCurve::Perceptual,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 }

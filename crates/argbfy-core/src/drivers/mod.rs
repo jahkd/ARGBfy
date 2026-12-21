@@ -6,6 +6,7 @@ pub mod asus_aura;
 pub mod asus_rog_peripherals;
 pub mod coolermaster;
 pub mod corsair;
+pub mod corsair_hydro_platinum;
 pub mod corsair_icue;
 pub mod ddp;
 pub mod dram_smbus;
@@ -27,6 +28,8 @@ pub mod msi;
 pub mod nanoleaf;
 pub mod nollie;
 pub mod nzxt;
+pub mod nzxt_kraken2;
+pub mod nzxt_smart_device_v1;
 pub mod philips_hue;
 pub mod qmk_openrgb;
 pub mod razer;
@@ -116,6 +119,9 @@ impl DriverRegistry {
                 Box::new(asrock::AsrockUsbDriver),
                 Box::new(thermaltake_evga::ThermaltakeEvgaDriver),
                 Box::new(asus_rog_peripherals::AsusRogPeripheralDriver),
+                Box::new(corsair_hydro_platinum::CorsairHydroPlatinumDriver),
+                Box::new(nzxt_kraken2::NzxtKraken2Driver),
+                Box::new(nzxt_smart_device_v1::NzxtSmartDeviceV1Driver),
             ],
             lamparray_plugin: hid_lamparray::HidLampArrayDriver,
         }
@@ -160,6 +166,34 @@ impl DriverRegistry {
         list.push(gpu_i2c::descriptor_palit_gpu());
         list.push(gpu_i2c::descriptor_zotac_gpu());
         list
+    }
+
+    /// HID interfaces that a driver would claim, without opening any of them.
+    ///
+    /// Used by the daemon's hotplug/permission watcher to notice controllers that
+    /// appear later (USB re-enumeration after resume, or a `uaccess` ACL granted
+    /// only once the user's seat session becomes active after login).
+    pub fn hid_candidates(&self, hid: &dyn HidTransport) -> Vec<HidDeviceInfo> {
+        let Ok(devices) = hid.enumerate() else {
+            return Vec::new();
+        };
+        let dedicated = self.dedicated_vid_pids();
+        devices
+            .into_iter()
+            .filter(|dev| {
+                self.hid_plugins.iter().any(|p| p.matches(dev))
+                    || (!dedicated.contains(&(dev.vendor_id, dev.product_id))
+                        && self.lamparray_plugin.matches(dev))
+            })
+            .collect()
+    }
+
+    fn dedicated_vid_pids(&self) -> HashSet<(u16, u16)> {
+        self.hid_plugins
+            .iter()
+            .flat_map(|p| p.descriptor().devices)
+            .map(|d| (d.vendor_id, d.product_id))
+            .collect()
     }
 
     pub fn detect_all(
@@ -215,15 +249,17 @@ impl DriverRegistry {
 
         // Collect all VID:PIDs owned by dedicated vendor HID drivers so HID LampArray
         // never double-claims an auxiliary interface (e.g. ASUS 0b05:19af interface 3).
-        let dedicated_vid_pids: HashSet<(u16, u16)> = self
-            .hid_plugins
-            .iter()
-            .flat_map(|p| p.descriptor().devices)
-            .map(|d| (d.vendor_id, d.product_id))
-            .collect();
+        let dedicated_vid_pids = self.dedicated_vid_pids();
 
+        // hidapi on Linux reports one entry per top-level usage, all with the same
+        // hidraw path. Open each path at most once so a controller never appears
+        // twice (two handles racing on one device).
+        let mut opened_paths: HashSet<String> = HashSet::new();
         if let Ok(hid_devices) = hid.enumerate() {
             for dev in &hid_devices {
+                if opened_paths.contains(&dev.path) {
+                    continue;
+                }
                 let mut matched_vendor = false;
                 for plugin in &self.hid_plugins {
                     if plugin.matches(dev) {
@@ -231,6 +267,7 @@ impl DriverRegistry {
                         match plugin.open(dev, hid) {
                             Ok(mut ctrl) => {
                                 apply_saved_zone_sizes(ctrl.as_mut(), config);
+                                opened_paths.insert(dev.path.clone());
                                 found.push(ctrl);
                             }
                             Err(e) => {
@@ -250,6 +287,7 @@ impl DriverRegistry {
                     match self.lamparray_plugin.open(dev, hid) {
                         Ok(mut ctrl) => {
                             apply_saved_zone_sizes(ctrl.as_mut(), config);
+                            opened_paths.insert(dev.path.clone());
                             found.push(ctrl);
                         }
                         Err(e) => {
@@ -478,6 +516,44 @@ mod tests {
         MockHidHandle, MockHidTransport, MockHttpTransport, MockSerialHandle, MockSerialTransport,
         MockSmbusBus, MockSmbusTransport, MockUdpTransport, SmbusBusInfo,
     };
+
+    #[test]
+    fn same_hidraw_path_listed_per_usage_is_opened_once() {
+        let mut hid = MockHidTransport::new();
+        for usage in [(0xFF00u16, 0x0001u16), (0x0001, 0x0006)] {
+            hid.add_device(
+                HidDeviceInfo {
+                    path: "/dev/hidraw9".into(),
+                    vendor_id: 0x1B1C,
+                    product_id: 0x0C0B,
+                    serial_number: "X".into(),
+                    manufacturer: "Corsair".into(),
+                    product: "Lighting Node Pro".into(),
+                    interface_number: 0,
+                    usage_page: usage.0,
+                    usage: usage.1,
+                },
+                MockHidHandle::new(),
+            );
+        }
+        let cfg = AppConfig {
+            sysfs_leds_enabled: false,
+            ..AppConfig::default()
+        };
+        let found = DriverRegistry::new().detect_with_transports(
+            &hid,
+            Arc::new(MockHttpTransport::new()),
+            Arc::new(MockUdpTransport::new()),
+            &MockSerialTransport::new(),
+            &MockSmbusTransport::new(),
+            &cfg,
+        );
+        let n = found
+            .iter()
+            .filter(|c| c.info().location == "/dev/hidraw9")
+            .count();
+        assert_eq!(n, 1, "one controller per hidraw path");
+    }
 
     #[test]
     fn registry_detects_multiple_vendors_and_generates_udev() {

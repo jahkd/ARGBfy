@@ -371,7 +371,21 @@ impl AppConfig {
 
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match toml::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // Keep the user's file instead of silently overwriting it with
+                    // defaults on the next save.
+                    let backup = path.with_extension("toml.bak");
+                    let _ = std::fs::copy(path, &backup);
+                    eprintln!(
+                        "warning: could not parse {} ({e}); using defaults, original kept at {}",
+                        path.display(),
+                        backup.display()
+                    );
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
@@ -386,23 +400,44 @@ impl AppConfig {
         }
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, encoded)?;
+        // Atomic replace so a crash never leaves a truncated config, and 0600 on
+        // Unix because the file can hold Hue API keys and MQTT passwords.
+        // Unique per process: the GUI and the daemon can save at the same time.
+        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            std::io::Write::write_all(&mut f, encoded.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
+    /// Persist one zone's LED count. `current_sizes` are the controller's present
+    /// zone sizes; they seed a new entry so other zones keep their LED counts
+    /// instead of being saved as 0 (which blanked those headers after a restart).
     pub fn set_zone_size(
         &mut self,
         device_key: &str,
         zone_idx: usize,
-        zone_count: usize,
+        current_sizes: &[usize],
         size: usize,
     ) {
+        let zone_count = current_sizes.len().max(zone_idx + 1);
         let entry = self
             .zone_sizes
             .entry(device_key.to_string())
-            .or_insert_with(|| vec![0; zone_count]);
+            .or_insert_with(|| current_sizes.to_vec());
         if entry.len() < zone_count {
-            entry.resize(zone_count, 0);
+            let start = entry.len();
+            entry.extend((start..zone_count).map(|i| current_sizes.get(i).copied().unwrap_or(0)));
         }
         entry[zone_idx] = size;
     }
@@ -411,6 +446,30 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_one_zone_keeps_other_zone_sizes() {
+        let mut cfg = AppConfig::default();
+        cfg.set_zone_size("0b05:19af:X", 2, &[1, 120, 120, 120], 60);
+        assert_eq!(cfg.zone_sizes["0b05:19af:X"], vec![1, 120, 60, 120]);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_not_lost() {
+        let dir = std::env::temp_dir().join(format!("argbfy-cfg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "default_luminosity = \"oops\"\n").unwrap();
+        let cfg = AppConfig::load_from(&path);
+        assert_eq!(
+            cfg.default_luminosity,
+            AppConfig::default().default_luminosity
+        );
+        assert!(dir.join("config.toml.bak").exists());
+        cfg.save_to(&path).unwrap();
+        assert!(AppConfig::load_from(&path).default_luminosity <= 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn config_roundtrips_toml() {
@@ -448,7 +507,7 @@ mod tests {
             led_count: 60,
             name: "Ambient Strip".into(),
         });
-        cfg.set_zone_size("0b05:19af:9876543210", 1, 4, 120);
+        cfg.set_zone_size("0b05:19af:9876543210", 1, &[1, 60, 60, 60], 120);
 
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let decoded: AppConfig = toml::from_str(&raw).unwrap();

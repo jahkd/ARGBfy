@@ -140,7 +140,7 @@ fn config_toml_roundtrip() {
         wled_endpoints: vec!["192.168.1.99".into()],
         ..Default::default()
     };
-    cfg.set_zone_size("0b05:19af:9876543210", 1, 4, 80);
+    cfg.set_zone_size("0b05:19af:9876543210", 1, &[1, 120, 120, 120], 80);
 
     let raw = toml::to_string_pretty(&cfg).unwrap();
     let parsed: AppConfig = toml::from_str(&raw).unwrap();
@@ -269,8 +269,8 @@ fn verified_vid_pid_fixes_and_no_duplicates() {
     let descs = reg.descriptors();
     assert_eq!(
         descs.len(),
-        50,
-        "expected 50 built-in drivers across 7 transports"
+        53,
+        "expected 53 built-in drivers across 7 transports"
     );
 
     let all: Vec<_> = descs.iter().flat_map(|d| d.devices.iter()).collect();

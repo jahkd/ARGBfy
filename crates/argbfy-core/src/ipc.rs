@@ -95,13 +95,31 @@ pub enum DaemonResponse {
 #[cfg(unix)]
 pub fn send_request(socket_path: &Path, req: &DaemonRequest) -> std::io::Result<DaemonResponse> {
     let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(response_timeout(req)))?;
+    stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
     exchange_json_line(&mut stream, req)
 }
 
 #[cfg(not(unix))]
 pub fn send_request(_socket_path: &Path, req: &DaemonRequest) -> std::io::Result<DaemonResponse> {
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", DEFAULT_TCP_PORT))?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_TCP_PORT));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, CLIENT_WRITE_TIMEOUT)?;
+    stream.set_read_timeout(Some(response_timeout(req)))?;
+    stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
     exchange_json_line(&mut stream, req)
+}
+
+const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a client waits for the daemon. A rescan (ReloadDevices) can take a
+/// while with network endpoints configured; everything else answers quickly.
+/// Without a bound a hung daemon froze the GUI and tray forever.
+fn response_timeout(req: &DaemonRequest) -> std::time::Duration {
+    match req {
+        DaemonRequest::Ping => std::time::Duration::from_secs(2),
+        DaemonRequest::ReloadDevices => std::time::Duration::from_secs(60),
+        _ => std::time::Duration::from_secs(20),
+    }
 }
 
 fn exchange_json_line<S: std::io::Read + Write>(

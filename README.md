@@ -1,77 +1,94 @@
 # ARGBfy
 
-Open-source RGB/ARGB controller for Linux and Windows. Provides a CLI, a local daemon, a desktop GUI, and a GNOME top-bar tray icon on Linux, with perceptual luminosity control and 41 built-in profiles in six categories.
+ARGBfy controls RGB and ARGB lighting on Linux and Windows. It has a CLI, a background daemon, a desktop GUI, and a tray icon on Linux. It supports 53 drivers, 1,213 USB device IDs, and 81 built-in profiles.
 
-## Architecture Overview
+## What ARGBfy Does Differently
 
-ARGBfy is a Rust Cargo workspace with three crates:
+ARGBfy uses the OpenRGB source code as a protocol reference. It adds these behaviors:
 
-| Crate | Binary / Role |
-|---|---|
-| `crates/argbfy-core` | Color math (perceptual gamma 2.2 and linear luminosity), 50 controller drivers across 7 transports (HID, HTTP, UDP, TCP, Serial, Sysfs, SMBus/I2C), plus optional OpenRGB SDK v6 server/bridge with deterministic mocks, profiles, TOML config, IPC types (Unix socket on Linux, `127.0.0.1:47391` on Windows), and the GitHub Releases updater. |
-| `crates/argbfy-cli` | `argbfy` console CLI and local daemon that keeps HID handles open across CLI, GUI, and tray calls (`$XDG_RUNTIME_DIR/argbfy.sock` on Linux, `127.0.0.1:47391` on Windows). |
-| `crates/argbfy-gui` | `argbfy-gui` `eframe`/`egui` desktop app with Lighting, Profiles, Devices & Zones, Settings & System, and About tabs. On Linux it also provides the `ksni` StatusNotifier tray icon (`--minimized`). On Windows it opens no console window. |
+- **It finds controllers that appear after startup.** At login, the daemon can start before Linux gives you access to `/dev/hidraw*`. The daemon checks every 2 seconds. When a controller appears, becomes accessible, or reconnects, the daemon detects it and applies your lighting again. You do not set a detection delay.
+- **It applies your lighting again after suspend.** Many controllers go back to the firmware effect after a resume. The daemon detects the resume and sends your last lighting again.
+- **It dims hardware effects that have no brightness control.** The daemon renders these effects in software at the brightness that you set.
+- **It renders effects that the hardware does not have.** Examples: Candle Flicker, Fireplace, Heartbeat, Starfield.
+- **It identifies a device before it writes to it.** For example, the QMK driver does not send commands to a keyboard with stock VIA firmware.
+- **It sends no data that you did not request.** ARGBfy has no telemetry. It checks for updates only when you ask.
+
+## Components
+
+ARGBfy is a Rust workspace with three crates:
+
+| Crate | Binary | Function |
+|---|---|---|
+| `crates/argbfy-core` | (library) | Drivers, transports, color math, profiles, configuration, daemon IPC, hotplug watcher, and updater. |
+| `crates/argbfy-cli` | `argbfy` | CLI and daemon. The daemon keeps the controllers open for the CLI, GUI, and tray. |
+| `crates/argbfy-gui` | `argbfy-gui` | Desktop window with Lighting, Profiles, Devices and Zones, Settings, and About tabs. On Linux it also runs the tray icon. |
 
 ## Supported Controllers
 
-ARGBfy ships **50 built-in drivers** and **1,219 verified USB VID:PIDs** across seven transports (`USB HID`, `HTTP`, `UDP`, `TCP`, `Serial`, Linux `Sysfs`, and opt-in `SMBus/I2C` via Linux `i2c-dev` or Windows `PawnIO`). Run `argbfy drivers` for the full device table.
+Run `argbfy drivers` to see the full list of devices.
 
-| Transport | Drivers | Coverage |
+| Transport | Drivers | Devices |
 |---|---|---|
-| **USB HID (20)** | `asus-aura-usb`, `asus-rog-peripherals`, `corsair-lighting`, `corsair-icue-link`, `nzxt-hue2`, `msi-mystic-light`, `gigabyte-rgb-fusion2`, `asrock-polychrome-usb`, `lianli-uni-hub`, `coolermaster-argb`, `thermaltake-evga`, `razer-chroma`, `qmk-openrgb`, `logitech-hidpp`, `steelseries`, `hyperx`, `wooting`, `nollie-hid`, `drgb-hid`, `hid-lamparray` | Motherboards, ARGB hubs, fans, AIO coolers, cases, Strimer cables, QMK/VIA/Keychron/Wooting keyboards, Logitech G, SteelSeries, HyperX, ASUS ROG, Razer Chroma peripherals, and USB-IF HID LampArray (`0x0059`). |
-| **Network, Smart Lighting & Bridge (15)** | `wled-http`, `e131-sacn`, `ddp-udp`, `artnet-dmx`, `govee-lan`, `wiz-udp`, `twinkly-xled`, `philips-hue`, `nanoleaf`, `lifx`, `yeelight`, `tplink-kasa`, `elgato`, `home-assistant-mqtt`, `openrgb-sdk-bridge` | WLED, E1.31, DDP, Art-Net 4, Govee, WiZ, Twinkly, Philips Hue, Nanoleaf, LIFX, Yeelight, TP-Link Kasa, Elgato, Home Assistant MQTT (Matter/Thread/Zigbee), and optional OpenRGB SDK v6 server/bridge (port 6742). |
-| **USB-Serial (2)** | `serial-adalight`, `serial-tpm2` | Adalight and TPM2 Arduino/ESP/RP2040 LED strips. Configured in `config.toml`. |
-| **Linux Sysfs (1)** | `linux-sysfs-leds` | Standard `/sys/class/leds` multicolor/RGB devices (laptop keyboards, handhelds, kernel LEDs). |
-| **SMBus / I2C (12, opt-in)** | `ene-smbus`, `corsair-dram-smbus`, `crucial-dram-smbus`, `kingston-fury-smbus`, `asrock-polychrome-smbus`, `asus-gpu-i2c`, `gigabyte-gpu-i2c`, `msi-gpu-i2c`, `evga-gpu-i2c`, `sapphire-gpu-i2c`, `palit-gpu-i2c`, `zotac-gpu-i2c` | DDR4/DDR5 RGB DRAM, ASRock Polychrome SMBus boards, and ASUS/Gigabyte/MSI/EVGA/Sapphire/Palit/Gainward/Zotac GPUs via Linux `/dev/i2c-*` or Windows `PawnIO` (no WinRing0). Off by default (`smbus_enabled = true`). |
+| USB HID (23) | `asus-aura-usb`, `asus-rog-peripherals`, `corsair-lighting-node`, `corsair-hydro-platinum`, `corsair-icue-link`, `nzxt-hue2`, `nzxt-kraken2`, `nzxt-smart-device-v1`, `msi-mystic-light`, `gigabyte-rgb-fusion2`, `asrock-polychrome-usb`, `lianli-uni-hub`, `coolermaster-argb`, `thermaltake-evga`, `razer-chroma`, `qmk-openrgb`, `logitech-hidpp`, `steelseries`, `hyperx`, `wooting`, `nollie-hid`, `drgb-hid`, `hid-lamparray` | Motherboards, ARGB hubs, fans, AIO coolers, cases, keyboards, mice, headsets, and HID LampArray devices. |
+| Network (15) | `wled-http`, `e131-sacn`, `ddp-udp`, `artnet-dmx`, `govee-lan`, `wiz-udp`, `twinkly-xled`, `philips-hue`, `nanoleaf`, `lifx`, `yeelight`, `tplink-kasa`, `elgato`, `home-assistant-mqtt`, `openrgb-sdk-bridge` | LED strips, smart lights, and controllers in an OpenRGB SDK server. You add each endpoint in `config.toml` or in Settings. |
+| USB serial (2) | `serial-adalight`, `serial-tpm2` | Arduino, ESP, and RP2040 LED strips. |
+| Linux sysfs (1) | `linux-sysfs-leds` | RGB LEDs in `/sys/class/leds`, for example laptop keyboards. |
+| SMBus/I2C (12, opt-in) | `ene-smbus`, `corsair-dram-smbus`, `crucial-dram-smbus`, `kingston-fury-smbus`, `asrock-polychrome-smbus`, `asus-gpu-i2c`, `gigabyte-gpu-i2c`, `msi-gpu-i2c`, `evga-gpu-i2c`, `sapphire-gpu-i2c`, `palit-gpu-i2c`, `zotac-gpu-i2c` | RGB memory and graphics cards. Linux uses `/dev/i2c-*`. Windows uses PawnIO. This transport is off until you set `smbus_enabled = true`. |
 
-## Quick Start & Installation
+ARGBfy has no driver for the Corsair Commander Core and Commander Core XT. These devices need a protocol that ARGBfy does not have yet.
 
-### Install on Linux
+## Install
 
-Download the package for your architecture from [GitHub Releases](https://github.com/jahkd/ARGBfy/releases):
+### Linux
 
-| Format | x86_64 | aarch64 |
-|---|---|---|
-| Debian / Ubuntu | `argbfy_<version>_amd64.deb` | `argbfy_<version>_arm64.deb` |
-| Fedora / RHEL / openSUSE | `argbfy-<version>-1.x86_64.rpm` | `argbfy-<version>-1.aarch64.rpm` |
-| AppImage (portable) | `argbfy-<version>-linux-x86_64.AppImage` | `argbfy-<version>-linux-aarch64.AppImage` |
-| Portable archive | `argbfy-linux-x86_64.tar.gz` | `argbfy-linux-aarch64.tar.gz` |
+Download the package for your distribution and architecture from [GitHub Releases](https://github.com/jahkd/ARGBfy/releases).
+
+| Format | x86_64 | aarch64 | armv7 |
+|---|---|---|---|
+| Debian, Ubuntu, Mint, Raspberry Pi OS | `argbfy_<version>_amd64.deb` | `argbfy_<version>_arm64.deb` | `argbfy_<version>_armhf.deb` |
+| Fedora, RHEL, openSUSE | `argbfy-<version>-1.x86_64.rpm` | `argbfy-<version>-1.aarch64.rpm` | `argbfy-<version>-1.armv7hl.rpm` |
+| AppImage | `argbfy-<version>-linux-x86_64.AppImage` | `argbfy-<version>-linux-aarch64.AppImage` | When available |
+| Archive (Arch, other distributions) | `argbfy-linux-x86_64.tar.gz` | `argbfy-linux-aarch64.tar.gz` | `argbfy-linux-armv7.tar.gz` |
 
 ```bash
-# Debian / Ubuntu
-sudo apt install ./argbfy_1.1.2_amd64.deb
+# Debian, Ubuntu
+sudo apt install ./argbfy_1.2.0_amd64.deb
 
-# Fedora / RHEL
-sudo dnf install ./argbfy-1.1.2-1.x86_64.rpm
+# Fedora, RHEL
+sudo dnf install ./argbfy-1.2.0-1.x86_64.rpm
 
-# AppImage
-chmod +x argbfy-1.1.2-linux-x86_64.AppImage
-./argbfy-1.1.2-linux-x86_64.AppImage            # opens the GUI
-./argbfy-1.1.2-linux-x86_64.AppImage --cli list # runs the CLI
-
-# Portable archive
+# Archive
 tar -xzf argbfy-linux-x86_64.tar.gz
 install -Dm755 argbfy ~/.local/bin/argbfy
 install -Dm755 argbfy-gui ~/.local/bin/argbfy-gui
 ```
 
-The `.deb` and `.rpm` packages install `/usr/bin/argbfy`, `/usr/bin/argbfy-gui`, `/usr/lib/udev/rules.d/60-argbfy.rules`, `/usr/lib/systemd/user/argbfy.service`, the desktop entry, and hicolor icons.
+The `.deb` and `.rpm` packages install the binaries in `/usr/bin`, the udev rules, a systemd user service, a desktop entry, and icons. The package reloads the udev rules during installation.
 
-### Install on Windows
+To run the AppImage:
 
-| Format | x86_64 | aarch64 |
-|---|---|---|
-| Setup installer | `argbfy-<version>-windows-x86_64-setup.exe` | `argbfy-<version>-windows-aarch64-setup.exe` |
-| Portable archive | `argbfy-windows-x86_64.zip` | `argbfy-windows-aarch64.zip` |
+```bash
+chmod +x argbfy-1.2.0-linux-x86_64.AppImage
+./argbfy-1.2.0-linux-x86_64.AppImage             # opens the GUI
+./argbfy-1.2.0-linux-x86_64.AppImage --cli list  # runs the CLI
+```
 
-- The Setup installer installs per-user into `%LOCALAPPDATA%\ARGBfy`, creates a Start Menu shortcut for `ARGBfy` (`argbfy-gui.exe`), offers optional Desktop shortcut and "Launch ARGBfy at Windows startup" options, can add `argbfy.exe` to the user `PATH`, and includes an uninstaller.
-- `argbfy.exe` is a console application for PowerShell, Windows Terminal, and CMD. `argbfy-gui.exe` is a window-only app and does not open a console window.
-- Verify downloads with the matching `.sha256` file or `SHA256SUMS.txt`.
+### Windows
+
+| Format | x86_64 | aarch64 | x86 (32-bit) |
+|---|---|---|---|
+| Setup | `argbfy-<version>-windows-x86_64-setup.exe` | `argbfy-<version>-windows-aarch64-setup.exe` | `argbfy-<version>-windows-i686-setup.exe` |
+| Archive | `argbfy-windows-x86_64.zip` | `argbfy-windows-aarch64.zip` | `argbfy-windows-i686.zip` |
+
+- Setup installs ARGBfy for the current user in `%LOCALAPPDATA%\ARGBfy`. You do not need administrator rights.
+- Select **Start the ARGBfy daemon at login** in Setup to apply your startup profile each time you log in.
+- `argbfy.exe` is a console program. `argbfy-gui.exe` opens no console window.
+- Check each download against its `.sha256` file or `SHA256SUMS.txt`.
 
 ### Build from Source
 
 ```bash
-# Ubuntu / Debian build dependencies
+# Debian, Ubuntu
 sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
 
 cargo build --release --workspace
@@ -79,14 +96,29 @@ install -Dm755 target/release/argbfy ~/.local/bin/argbfy
 install -Dm755 target/release/argbfy-gui ~/.local/bin/argbfy-gui
 ```
 
-### Linux udev Rules (No Root Required)
+## Set Up on Linux
+
+### 1. Give Your User Access to the Controllers
+
+The packages install the udev rules for you. For an archive or a source build, install the rules:
 
 ```bash
 argbfy udev | sudo tee /etc/udev/rules.d/60-argbfy.rules >/dev/null
-sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo udevadm control --reload-rules
+sudo udevadm trigger
 ```
 
-### Systemd User Service (Daemon)
+The rules give access to the user at the local seat (`TAG+="uaccess"`). You do not run ARGBfy as `root`.
+
+### 2. Start the Daemon at Login
+
+With a `.deb` or `.rpm` package:
+
+```bash
+systemctl --user enable --now argbfy.service
+```
+
+With an archive or a source build:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -95,57 +127,78 @@ systemctl --user daemon-reload
 systemctl --user enable --now argbfy.service
 ```
 
-## CLI Usage
+The daemon applies the startup profile (`startup_profile` in `config.toml`) when it finds your controllers. If a controller is not accessible at login, the daemon applies the profile when the controller becomes accessible.
+
+## CLI
 
 ```bash
-argbfy list                               # Detect connected controllers
-argbfy info 0                             # Show zones, modes, firmware
-argbfy color "#00D4FF" -l 40              # Solid color at 40% perceptual luminosity
-argbfy apply cyberpunk -l 50              # Apply built-in/saved profile at 50%
-argbfy apply "Dark Zero"                  # Turn LEDs off (preserves active luminosity)
-argbfy mode Rainbow                       # Switch to native hardware Rainbow mode
-argbfy zone resize 0 1 60                 # Resize ARGB Header 1 to 60 LEDs (saved to config.toml)
-argbfy version                            # Print version, git commit, and build date
-argbfy upgrade --check                    # Check GitHub Releases without installing
-argbfy upgrade                            # Interactive confirm-before-upgrade
-argbfy profiles                           # List profiles grouped by category
-argbfy profiles --category neon           # List one category
-argbfy profile init                       # Install missing built-in profiles
+argbfy list                      # Show the detected controllers
+argbfy info 0                    # Show the zones, modes, and firmware of controller 0
+argbfy color "#00D4FF" -l 40     # Set one color at 40% luminosity
+argbfy apply cyberpunk -l 50     # Apply a profile at 50% luminosity
+argbfy apply "Dark Zero"         # Turn all LEDs off. Your luminosity setting stays.
+argbfy apply "Candle Flicker"    # Start a software effect (the daemon must run)
+argbfy mode Rainbow              # Start the hardware Rainbow effect
+argbfy zone resize 0 1 60        # Set header 1 of controller 0 to 60 LEDs
+argbfy profiles                  # List the profiles by category
+argbfy profiles --category neon  # List one category
+argbfy profile init              # Install the missing built-in profiles
+argbfy version                   # Show the version, commit, and build date
+argbfy upgrade --check           # Check for a new release. Install nothing.
+argbfy upgrade                   # Install a new release after you confirm
 ```
+
+Add `--direct` to use the controllers without the daemon. Software effects and software dimming need the daemon.
 
 ## Profiles
 
-41 built-in profiles in six categories: Essentials (5), Solids & Accents (7), Ambient & Workspace (6), Neon & Synth (8), Nature & Sky (7), and Hardware Effects (8). User-saved profiles go in Custom.
+ARGBfy has 81 built-in profiles in six categories:
 
-- The Profiles tab filters by category and searches names and descriptions, and shows profiles under category headers.
-- `argbfy profiles` (or `argbfy profile list`) prints profiles grouped by category; `--category <name>` limits output to one group.
-- The Linux tray lists profiles in one submenu per category under **Quick Profiles**.
-- On daemon start, missing built-in profiles are written to `~/.config/argbfy/profiles/` and saved files with a missing or legacy category (`utility`, `gradient`, `animated`) get the current category. Existing profile contents are not overwritten.
+| Category | Profiles | Examples |
+|---|---|---|
+| Essentials | 8 | Dark Zero, Warm White 2700K, Daylight 6500K |
+| Solids & Accents | 16 | Crimson, Teal, Pastel Mint |
+| Ambient & Workspace | 8 | Focus Cool, Reading Nook |
+| Neon & Synth | 14 | Cyberpunk, Miami Nights, Pride |
+| Nature & Sky | 14 | Northern Lights, Ocean Depth, Ember |
+| Hardware Effects | 21 | Rainbow, Breathing Red, Candle Flicker, Heartbeat |
 
-## Desktop GUI & Tray
+Profiles that you save go in the Custom category.
 
-- `argbfy-gui`: opens the desktop utility window (single-instance). On Linux it also ensures the top-bar tray icon is running.
-- `argbfy-gui --minimized`: on Linux, runs only the top-bar tray icon (for login autostart). On Windows there is no tray, so the window opens.
-- On Windows, `argbfy-gui.exe` is window-only and never opens a console window; use `argbfy.exe` for CLI commands.
-- **About tab**: shows version, git commit, build date, and supported controllers. **Check for Updates** queries GitHub Releases and asks for confirmation before installing.
+- The daemon installs new built-in profiles in `~/.config/argbfy/profiles/` when it starts. It does not change profiles that are already there.
+- The Hardware Effects category has hardware effects and software effects. A software effect works on each controller that has a Direct mode.
 
-## Upgrading
+## GUI and Tray
 
-- **In-app:** Open **About ARGBfy** -> **Check for Updates** -> review the version and release notes -> click **Install & Upgrade**.
-- **CLI:** Run `argbfy upgrade`. Archives are verified against `SHA256SUMS` when present (a mismatch aborts the upgrade) and installed atomically into `~/.local/bin/` on Linux (or `%LOCALAPPDATA%\ARGBfy\bin` on Windows), and `argbfy.service` is restarted automatically on Linux. The updater downloads the portable `.tar.gz` (Linux) or `.zip` (Windows) for the current OS and architecture.
+- `argbfy-gui` opens the window. Only one window runs at a time. On Linux it also starts the tray icon.
+- `argbfy-gui --minimized` on Linux starts only the tray icon. On Windows it starts the daemon in the background and opens no window.
+- The About tab shows the version and the supported controllers. **Check for Updates** asks before it installs.
+
+## Update ARGBfy
+
+- **GUI:** Open the About tab and click **Check for Updates**. Read the release notes. Click **Install & Upgrade**.
+- **CLI:** Run `argbfy upgrade`.
+
+The updater replaces the binaries in the folder of the program that runs. It checks the download against `SHA256SUMS`. A mismatch stops the update. On Linux it restarts `argbfy.service`.
+
+The updater does not change a package-managed installation (`/usr/bin`) or an AppImage. For these, install the new `.deb`, `.rpm`, or AppImage.
 
 ## Troubleshooting
 
-- **Permission denied on `/dev/hidraw*`:** Install the udev rules above and unplug/replug or run `sudo udevadm trigger`.
-- **Luminosity on hardware effects:** hardware-animated modes on controllers without a hardware brightness register (such as ASUS Aura Rainbow) are rendered by the daemon in Direct mode and dimmed in software. 0% turns the LEDs off. With `--direct`, no daemon is running, so these modes cannot be dimmed.
-- **Daemon not responding:** Check `systemctl --user status argbfy.service` or pass `--direct` to bypass the daemon.
+| Problem | Solution |
+|---|---|
+| `argbfy list` shows no controllers | Install the udev rules (see "Set Up on Linux"). Then disconnect and connect the device, or run `sudo udevadm trigger`. |
+| The daemon log shows "cannot open yet" | The daemon waits for access and tries again every 2 seconds. If the message continues, install the udev rules. |
+| Lighting is wrong after a reboot | Run `systemctl --user status argbfy.service`. If the status shows `disabled`, run `systemctl --user enable --now argbfy.service`. |
+| A hardware effect does not dim | The daemon dims effects in software. With `--direct`, no daemon runs, so it cannot dim them. |
+| The daemon does not respond | Run `journalctl --user -u argbfy.service`. Use `--direct` to bypass the daemon. |
 
 ## Documentation
 
-- [Adding Controllers](docs/ADDING_CONTROLLERS.md)
-- [Development & Architecture Guide](docs/DEVELOPMENT.md)
-- [Contributor & AI Agent Conventions](AGENTS.md)
-- [Contributing Guide](CONTRIBUTING.md)
+- [Rules for Contributors and Agents](AGENTS.md)
+- [Development and Architecture](docs/DEVELOPMENT.md)
+- [Add a Controller](docs/ADDING_CONTROLLERS.md)
+- [Contributing](CONTRIBUTING.md)
 - [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

@@ -79,6 +79,7 @@ impl HidDriverPlugin for LianLiDriver {
         SUPPORTED
             .iter()
             .any(|d| d.vendor_id == dev.vendor_id && d.product_id == dev.product_id)
+            && lighting_interface(dev)
     }
 
     fn open(
@@ -89,6 +90,20 @@ impl HidDriverPlugin for LianLiDriver {
         let handle = transport.open_path(&dev.path)?;
         Ok(Box::new(LianLiController::new(dev, handle)))
     }
+}
+
+/// Accepts only the lighting interface. The ENE-based hubs (VID 0x0CF2) use
+/// interface 1 with usage page 0xFF72 and usage 0xA1. The GA II Trinity
+/// (VID 0x0416) uses interface 2. Reference: OpenRGB
+/// `Controllers/LianLiController/LianLiControllerDetect.cpp`.
+fn lighting_interface(dev: &HidDeviceInfo) -> bool {
+    if dev.vendor_id == 0x0416 {
+        return dev.interface_number == 2;
+    }
+    if dev.usage_page != 0 {
+        return dev.usage_page == 0xFF72 && dev.usage == 0xA1;
+    }
+    dev.interface_number == 1
 }
 
 pub struct LianLiController {
@@ -269,10 +284,16 @@ mod tests {
             serial_number: "LL01".into(),
             manufacturer: "Lian Li".into(),
             product: "Uni Hub SL-Inf".into(),
-            interface_number: 0,
-            usage_page: 0,
-            usage: 0,
+            interface_number: 1,
+            usage_page: 0xFF72,
+            usage: 0xA1,
         };
+        assert!(LianLiDriver.matches(&dev));
+        let mut aux = dev.clone();
+        aux.interface_number = 0;
+        aux.usage_page = 0x0001;
+        aux.usage = 0x0006;
+        assert!(!LianLiDriver.matches(&aux));
         let mut ctrl = LianLiController::new(&dev, Box::new(handle.clone()));
         ctrl.set_zone_leds(1, &[Rgb::new(0x11, 0x22, 0x33)])
             .unwrap();

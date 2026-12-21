@@ -352,7 +352,20 @@ impl AsusAuraController {
         })
     }
 
+    /// Discard stale input reports so the next read returns the reply to our
+    /// request (same as OpenRGB's ClearReadBuffer).
+    fn drain_input(handle: &mut dyn HidDeviceHandle) {
+        let mut buf = [0u8; AURA_PACKET_LEN];
+        for _ in 0..64 {
+            match handle.read_timeout(&mut buf, 0) {
+                Ok(n) if n > 0 => continue,
+                _ => break,
+            }
+        }
+    }
+
     fn query_firmware(handle: &mut dyn HidDeviceHandle) -> String {
+        Self::drain_input(handle);
         let mut req = [0u8; AURA_PACKET_LEN];
         req[0] = AURA_REPORT_ID;
         req[1] = CMD_GET_FIRMWARE;
@@ -373,6 +386,7 @@ impl AsusAuraController {
     }
 
     fn query_config_table(handle: &mut dyn HidDeviceHandle) -> Option<Vec<u8>> {
+        Self::drain_input(handle);
         let mut req = [0u8; AURA_PACKET_LEN];
         req[0] = AURA_REPORT_ID;
         req[1] = CMD_GET_CONFIG;
@@ -451,7 +465,9 @@ impl AsusAuraController {
 
     fn send_effect_color(&mut self, start_led: u8, led_count: u8, color: Rgb) -> Result<()> {
         let count = led_count.clamp(1, 16);
-        let mask: u16 = ((1u16 << count) - 1) << (start_led.min(15));
+        // u32 math: `1u16 << 16` overflowed (panic in debug, empty mask in release)
+        // on boards reporting 16 fixed LEDs.
+        let mask: u16 = ((((1u32 << count) - 1) << start_led.min(15)) & 0xFFFF) as u16;
         let mut pkt = [0u8; AURA_PACKET_LEN];
         pkt[0] = AURA_REPORT_ID;
         pkt[1] = CMD_SET_COLOR;
@@ -696,6 +712,29 @@ mod tests {
         assert_eq!(after[6][2], DIRECT_APPLY_FLAG);
         assert_eq!(after[12][2], 0x01 | DIRECT_APPLY_FLAG);
         assert_eq!(after[18][2], 0x02 | DIRECT_APPLY_FLAG);
+    }
+
+    #[test]
+    fn stale_input_report_is_drained_before_queries() {
+        let (dev, handle) = mock_b650m_device();
+        let mut stale = vec![0u8; 65];
+        stale[0] = 0xEC;
+        stale[1] = 0x30;
+        stale[4 + 0x02] = 7; // would mis-detect 7 ARGB headers if read as a reply
+        handle.push_stale_report(stale);
+        let ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        assert_eq!(ctrl.info().firmware, "AULA3-AR32-0309");
+        assert_eq!(ctrl.zones().len(), 4);
+    }
+
+    #[test]
+    fn effect_color_mask_with_16_fixed_leds_does_not_overflow() {
+        let (dev, handle) = mock_b650m_device();
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let before = handle.recorded_writes().len();
+        ctrl.send_effect_color(0, 16, Rgb::new(1, 2, 3)).unwrap();
+        let pkt = &handle.recorded_writes()[before];
+        assert_eq!((pkt[2], pkt[3]), (0xFF, 0xFF));
     }
 
     #[test]

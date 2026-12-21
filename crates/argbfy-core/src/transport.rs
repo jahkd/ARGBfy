@@ -130,6 +130,9 @@ pub struct MockHidState {
     pub writes: Vec<Vec<u8>>,
     pub feature_writes: Vec<Vec<u8>>,
     pub read_queue: VecDeque<Vec<u8>>,
+    /// Reports already sitting in the input buffer; only non-blocking reads
+    /// (timeout 0) return these, modelling stale data before a request.
+    pub stale_queue: VecDeque<Vec<u8>>,
     pub feature_read_queue: VecDeque<Vec<u8>>,
 }
 
@@ -146,6 +149,10 @@ impl MockHidHandle {
 
     pub fn push_read_response(&self, packet: Vec<u8>) {
         self.state.lock().unwrap().read_queue.push_back(packet);
+    }
+
+    pub fn push_stale_report(&self, packet: Vec<u8>) {
+        self.state.lock().unwrap().stale_queue.push_back(packet);
     }
 
     pub fn push_feature_response(&self, packet: Vec<u8>) {
@@ -171,9 +178,16 @@ impl HidDeviceHandle for MockHidHandle {
         Ok(data.len())
     }
 
-    fn read_timeout(&mut self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize> {
+    fn read_timeout(&mut self, buf: &mut [u8], timeout_ms: i32) -> Result<usize> {
         let mut st = self.state.lock().unwrap();
-        if let Some(pkt) = st.read_queue.pop_front() {
+        let next = if timeout_ms == 0 {
+            st.stale_queue.pop_front()
+        } else {
+            st.stale_queue
+                .pop_front()
+                .or_else(|| st.read_queue.pop_front())
+        };
+        if let Some(pkt) = next {
             let n = pkt.len().min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok(n)
@@ -605,13 +619,31 @@ fn configure_linux_serial(file: &std::fs::File, baud_rate: u32) -> Result<()> {
 
 impl SerialTransport for OsSerialTransport {
     fn open(&self, port: &str, baud_rate: u32) -> Result<Box<dyn SerialPortHandle>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true);
+        // Without O_NONBLOCK, open() on a tty whose termios lacks CLOCAL blocks
+        // until DCD is asserted, which hung detection on some USB adapters.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = opts
             .open(port)
             .map_err(|e| ControllerError::Serial(format!("open '{port}': {e}")))?;
         #[cfg(target_os = "linux")]
-        configure_linux_serial(&file, baud_rate)?;
+        {
+            configure_linux_serial(&file, baud_rate)?;
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            // Back to blocking writes once CLOCAL is set.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                }
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = baud_rate;
         Ok(Box::new(FileSerialHandle { file }))
@@ -1312,6 +1344,11 @@ pub struct SysfsLedDevice {
 pub trait SysfsTransport: Send + Sync {
     fn enumerate_leds(&self) -> Result<Vec<SysfsLedDevice>>;
     fn write_attr(&self, device_path: &str, attr: &str, value: &str) -> Result<()>;
+    /// Whether the LED's attributes can be written right now (permission check
+    /// without changing anything). Used by the daemon's hotplug watcher.
+    fn is_writable(&self, _device_path: &str) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -1324,6 +1361,14 @@ impl LinuxSysfsTransport {
 }
 
 impl SysfsTransport for LinuxSysfsTransport {
+    fn is_writable(&self, device_path: &str) -> bool {
+        // Opening for write without writing does not change the LED.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(std::path::Path::new(device_path).join("brightness"))
+            .is_ok()
+    }
+
     fn enumerate_leds(&self) -> Result<Vec<SysfsLedDevice>> {
         #[cfg(target_os = "linux")]
         {

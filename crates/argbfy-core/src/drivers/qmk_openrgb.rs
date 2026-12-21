@@ -2566,6 +2566,61 @@ const SUPPORTED: &[SupportedDevice] = &[
     },
 ];
 
+/// OpenRGB-QMK command IDs (byte 1 of the request, byte 0 of the reply).
+const CMD_GET_PROTOCOL_VERSION: u8 = 0x01;
+const CMD_GET_DEVICE_INFO: u8 = 0x03;
+const CMD_DIRECT_MODE_SET_LEDS: u8 = 0x09;
+
+/// OpenRGB-QMK protocol revisions that OpenRGB itself detects (rev 9, B, C, D, E).
+/// A stock VIA reply to command 0x01 has a big-endian u16 version, so byte 1 is 0x00
+/// and never matches this list.
+const KNOWN_PROTOCOL_VERSIONS: &[u8] = &[0x09, 0x0B, 0x0C, 0x0D, 0x0E];
+
+const READ_TIMEOUT_MS: i32 = 250;
+
+/// Send a read-only query and return the reply. The reply must echo `cmd` in byte 0.
+fn query(handle: &mut dyn HidDeviceHandle, cmd: u8) -> Result<[u8; 65]> {
+    let mut req = [0u8; 65];
+    req[1] = cmd;
+    handle.write(&req)?;
+    let mut resp = [0u8; 65];
+    let n = handle.read_timeout(&mut resp, READ_TIMEOUT_MS)?;
+    if n < 2 {
+        return Err(ControllerError::Protocol(format!(
+            "OpenRGB-QMK: no reply to command 0x{cmd:02X}."
+        )));
+    }
+    if resp[0] != cmd {
+        return Err(ControllerError::Protocol(format!(
+            "OpenRGB-QMK: reply to command 0x{cmd:02X} has command byte 0x{:02X}.",
+            resp[0]
+        )));
+    }
+    Ok(resp)
+}
+
+fn query_protocol_version(handle: &mut dyn HidDeviceHandle) -> Result<u8> {
+    let resp = query(handle, CMD_GET_PROTOCOL_VERSION)?;
+    let ver = resp[1];
+    if !KNOWN_PROTOCOL_VERSIONS.contains(&ver) {
+        return Err(ControllerError::Protocol(format!(
+            "OpenRGB-QMK: protocol version 0x{ver:02X} is not known. \
+             The firmware is possibly stock VIA. ARGBfy does not control this device."
+        )));
+    }
+    Ok(ver)
+}
+
+fn query_led_count(handle: &mut dyn HidDeviceHandle) -> Result<usize> {
+    let resp = query(handle, CMD_GET_DEVICE_INFO)?;
+    match resp[1] {
+        0 => Err(ControllerError::Protocol(
+            "OpenRGB-QMK: the device reports 0 LEDs.".into(),
+        )),
+        n => Ok(n as usize),
+    }
+}
+
 pub struct QmkOpenRgbDriver;
 
 impl HidDriverPlugin for QmkOpenRgbDriver {
@@ -2592,22 +2647,12 @@ impl HidDriverPlugin for QmkOpenRgbDriver {
         transport: &dyn HidTransport,
     ) -> Result<Box<dyn RgbController>> {
         let mut handle = transport.open_path(&dev.path)?;
-        let mut req = [0u8; 65];
-        req[1] = 0x01; // QMK_OPENRGB_GET_PROTOCOL_VERSION
-        let _ = handle.write(&req);
-        let mut resp = [0u8; 65];
-        let proto_ver = match handle.read_timeout(&mut resp, 50) {
-            Ok(n) if n >= 2 && resp[1] >= 0x09 => resp[1],
-            _ => 0x0B,
-        };
-        let mut info_req = [0u8; 65];
-        info_req[1] = 0x03; // QMK_OPENRGB_GET_DEVICE_INFO
-        let _ = handle.write(&info_req);
-        let mut info_resp = [0u8; 65];
-        let led_count = match handle.read_timeout(&mut info_resp, 50) {
-            Ok(n) if n >= 2 && info_resp[1] > 0 => info_resp[1] as usize,
-            _ => 87,
-        };
+        // Stock VIA firmware shares this Raw HID interface. VIA command 0x09 is
+        // id_custom_save (an EEPROM write), so the driver must prove that the
+        // firmware speaks OpenRGB-QMK before it sends any write command.
+        // Commands 0x01 and 0x03 are read-only on both protocols.
+        let proto_ver = query_protocol_version(handle.as_mut())?;
+        let led_count = query_led_count(handle.as_mut())?;
         let model = SUPPORTED
             .iter()
             .find(|s| s.vendor_id == dev.vendor_id && s.product_id == dev.product_id)
@@ -2664,7 +2709,7 @@ impl QmkOpenRgbController {
     fn flush(&mut self) -> Result<()> {
         for (chunk_idx, chunk) in self.leds.chunks(20).enumerate() {
             let mut pkt = [0u8; 65];
-            pkt[1] = 0x09; // QMK_OPENRGB_DIRECT_MODE_SET_LEDS
+            pkt[1] = CMD_DIRECT_MODE_SET_LEDS;
             pkt[2] = (chunk_idx * 20) as u8;
             pkt[3] = chunk.len() as u8;
             for (i, c) in chunk.iter().enumerate() {
@@ -2752,9 +2797,11 @@ mod tests {
         let mut tr = MockHidTransport::new();
         let handle = MockHidHandle::new();
         let mut ver = vec![0u8; 65];
+        ver[0] = CMD_GET_PROTOCOL_VERSION;
         ver[1] = 0x0E;
         handle.push_read_response(ver);
         let mut info = vec![0u8; 65];
+        info[0] = CMD_GET_DEVICE_INFO;
         info[1] = 25;
         handle.push_read_response(info);
         tr.add_device(
@@ -2783,5 +2830,91 @@ mod tests {
         assert_eq!(writes[2][3], 20);
         assert_eq!(writes[3][2], 20);
         assert_eq!(writes[3][3], 5);
+    }
+
+    fn via_device(handle: &MockHidHandle) -> MockHidTransport {
+        let mut tr = MockHidTransport::new();
+        tr.add_device(
+            HidDeviceInfo {
+                path: "/dev/hidraw3".into(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                serial_number: String::new(),
+                manufacturer: "Some Vendor".into(),
+                product: "VIA Board".into(),
+                interface_number: 1,
+                usage_page: 0xFF60,
+                usage: 0x0061,
+            },
+            handle.clone(),
+        );
+        tr
+    }
+
+    fn assert_rejected_without_writes(handle: &MockHidHandle, tr: &MockHidTransport) {
+        let devs = tr.enumerate().unwrap();
+        assert!(QmkOpenRgbDriver.open(&devs[0], tr).is_err());
+        let writes = handle.recorded_writes();
+        // Only read-only queries (0x01, maybe 0x03). Never 0x09 or any other write.
+        assert!(writes
+            .iter()
+            .all(|w| w[1] == CMD_GET_PROTOCOL_VERSION || w[1] == CMD_GET_DEVICE_INFO));
+        assert!(writes.iter().all(|w| w[1] != CMD_DIRECT_MODE_SET_LEDS));
+    }
+
+    #[test]
+    fn qmk_rejects_stock_via_firmware() {
+        // VIA replies to 0x01 with a big-endian u16 protocol version (0x000C).
+        let handle = MockHidHandle::new();
+        let mut resp = vec![0u8; 65];
+        resp[0] = 0x01;
+        resp[1] = 0x00;
+        resp[2] = 0x0C;
+        handle.push_read_response(resp);
+        let tr = via_device(&handle);
+        assert_rejected_without_writes(&handle, &tr);
+        assert_eq!(handle.recorded_writes().len(), 1);
+    }
+
+    #[test]
+    fn qmk_rejects_no_reply() {
+        let handle = MockHidHandle::new();
+        let tr = via_device(&handle);
+        assert_rejected_without_writes(&handle, &tr);
+    }
+
+    #[test]
+    fn qmk_rejects_wrong_command_echo_and_unknown_version() {
+        let handle = MockHidHandle::new();
+        let mut resp = vec![0u8; 65];
+        resp[0] = 0xFF;
+        resp[1] = 0x0B;
+        handle.push_read_response(resp);
+        let tr = via_device(&handle);
+        assert_rejected_without_writes(&handle, &tr);
+
+        let handle = MockHidHandle::new();
+        let mut resp = vec![0u8; 65];
+        resp[0] = CMD_GET_PROTOCOL_VERSION;
+        resp[1] = 0x42;
+        handle.push_read_response(resp);
+        let tr = via_device(&handle);
+        assert_rejected_without_writes(&handle, &tr);
+    }
+
+    #[test]
+    fn qmk_rejects_bad_device_info() {
+        let handle = MockHidHandle::new();
+        let mut ver = vec![0u8; 65];
+        ver[0] = CMD_GET_PROTOCOL_VERSION;
+        ver[1] = 0x0B;
+        handle.push_read_response(ver);
+        // Device info reply with zero LEDs.
+        let mut info = vec![0u8; 65];
+        info[0] = CMD_GET_DEVICE_INFO;
+        handle.push_read_response(info);
+        let tr = via_device(&handle);
+        assert_rejected_without_writes(&handle, &tr);
+        assert_eq!(handle.recorded_writes().len(), 2);
     }
 }
