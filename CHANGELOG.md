@@ -4,6 +4,18 @@ This file lists the notable changes in each ARGBfy release.
 It uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-22
+
+### Fixed
+- **The release build failed on Linux.** The release workflow set `CARGO_BUILD_TARGET` to an empty value for native builds. Cargo reads this variable and stops when it is empty. The workflow and `scripts/package-release.sh` now use `ARGBFY_TARGET`.
+- **CI failed at checkout on pull requests.** The workflow now fetches the pull request ref before the checkout.
+
+### Changed
+- CI cancels an older run when a newer push arrives on the same branch or pull request.
+
+### Notes
+- The `v1.2.0` tag has no published release, because its release build failed. Version 1.2.1 contains all changes of 1.2.0.
+
 ## [1.2.0] - 2026-12-21
 
 ### Fixed

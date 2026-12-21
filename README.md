@@ -52,10 +52,10 @@ Download the package for your distribution and architecture from [GitHub Release
 
 ```bash
 # Debian, Ubuntu
-sudo apt install ./argbfy_1.2.0_amd64.deb
+sudo apt install ./argbfy_1.2.1_amd64.deb
 
 # Fedora, RHEL
-sudo dnf install ./argbfy-1.2.0-1.x86_64.rpm
+sudo dnf install ./argbfy-1.2.1-1.x86_64.rpm
 
 # Archive
 tar -xzf argbfy-linux-x86_64.tar.gz
@@ -68,9 +68,9 @@ The `.deb` and `.rpm` packages install the binaries in `/usr/bin`, the udev rule
 To run the AppImage:
 
 ```bash
-chmod +x argbfy-1.2.0-linux-x86_64.AppImage
-./argbfy-1.2.0-linux-x86_64.AppImage             # opens the GUI
-./argbfy-1.2.0-linux-x86_64.AppImage --cli list  # runs the CLI
+chmod +x argbfy-1.2.1-linux-x86_64.AppImage
+./argbfy-1.2.1-linux-x86_64.AppImage             # opens the GUI
+./argbfy-1.2.1-linux-x86_64.AppImage --cli list  # runs the CLI
 ```
 
 ### Windows

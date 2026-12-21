@@ -40,7 +40,7 @@ jobs:
     name: Package (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     env:
-      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      ARGBFY_TARGET: ${{ matrix.target }}
     steps:
       - name: Checkout SHA-256 repository
         env:
@@ -87,9 +87,9 @@ jobs:
           components: rustfmt, clippy
       - name: Run Clippy and tests
         run: |
-          if [ -n "$CARGO_BUILD_TARGET" ]; then
-            cargo clippy --workspace --all-targets --target "$CARGO_BUILD_TARGET" -- -D warnings
-            cargo test --workspace --target "$CARGO_BUILD_TARGET"
+          if [ -n "$ARGBFY_TARGET" ]; then
+            cargo clippy --workspace --all-targets --target "$ARGBFY_TARGET" -- -D warnings
+            cargo test --workspace --target "$ARGBFY_TARGET"
           else
             cargo clippy --workspace --all-targets -- -D warnings
             cargo test --workspace

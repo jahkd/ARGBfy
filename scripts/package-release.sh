@@ -6,7 +6,8 @@ set -euo pipefail
 # Usage: scripts/package-release.sh [VERSION]
 #
 # Environment:
-#   CARGO_BUILD_TARGET  Rust target triple to package (for example armv7-unknown-linux-gnueabihf).
+#   ARGBFY_TARGET       Rust target triple to package (for example armv7-unknown-linux-gnueabihf).
+#                       Do not use CARGO_BUILD_TARGET: cargo reads it too, and an empty value stops cargo.
 #                       Empty means the host target (target/release).
 #   BIN_RUNNER          Command prefix that runs a target binary on this host
 #                       (for example "qemu-arm -L /usr/arm-linux-gnueabihf").
@@ -15,7 +16,7 @@ set -euo pipefail
 #   SKIP_BUILD=1        Use the binaries that are already built.
 VERSION="${1:-$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')}"
 OS="linux"
-TARGET="${CARGO_BUILD_TARGET:-}"
+TARGET="${ARGBFY_TARGET:-}"
 if [ -n "${TARGET}" ]; then
   TARGET_ARCH="${TARGET%%-*}"
   BIN_DIR="target/${TARGET}/release"
