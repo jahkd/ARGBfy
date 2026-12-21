@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# One CI run per branch or pull request. A newer push cancels the older run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     strategy:
