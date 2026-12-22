@@ -23,6 +23,11 @@ impl SysfsLedsDriver {
     pub fn detect(transport: Arc<dyn SysfsTransport>) -> Result<Vec<Box<dyn RgbController>>> {
         let mut out: Vec<Box<dyn RgbController>> = Vec::new();
         for dev in transport.enumerate_leds()? {
+            // Without the udev rule, only root can write to an LED. The daemon scans again
+            // when the LED becomes writable.
+            if !transport.is_writable(&dev.path) {
+                continue;
+            }
             out.push(Box::new(SysfsLedController {
                 device: dev.clone(),
                 transport: transport.clone(),
@@ -66,14 +71,18 @@ pub struct SysfsLedController {
 
 impl SysfsLedController {
     fn write_rgb(&self, c: Rgb) -> Result<()> {
+        // The kernel shows brightness * multi_intensity / max_brightness for each channel.
+        // Thus the full value of a channel is max_brightness, and not always 255.
+        let max = self.device.max_brightness;
+        let scale = |v: u8| ((u64::from(v) * u64::from(max) + 127) / 255).to_string();
         let intensities: Vec<String> = self
             .device
             .multi_index
             .iter()
             .map(|ch| match ch.as_str() {
-                "red" => c.r.to_string(),
-                "green" => c.g.to_string(),
-                "blue" => c.b.to_string(),
+                "red" => scale(c.r),
+                "green" => scale(c.g),
+                "blue" => scale(c.b),
                 _ => "0".to_string(),
             })
             .collect();
@@ -169,5 +178,44 @@ mod tests {
         assert_eq!(writes[0].2, "10 20 30");
         assert_eq!(writes[1].1, "brightness");
         assert_eq!(writes[1].2, "255");
+    }
+
+    #[test]
+    fn sysfs_scales_channels_to_max_brightness() {
+        for (max, want) in [
+            (100, "100 50 0"),
+            (255, "255 128 1"),
+            (65535, "65535 32896 257"),
+        ] {
+            let mock = Arc::new(MockSysfsTransport::new());
+            mock.add_device(SysfsLedDevice {
+                name: "kbd".into(),
+                path: "/sys/class/leds/kbd".into(),
+                max_brightness: max,
+                multi_index: vec!["red".into(), "green".into(), "blue".into()],
+            });
+            let mut ctrls = SysfsLedsDriver::detect(mock.clone()).unwrap();
+            ctrls[0].set_all_leds(&[Rgb::new(255, 128, 1)]).unwrap();
+            let writes = mock.recorded_writes();
+            assert_eq!(writes[0].2, want);
+            assert_eq!(writes[1].2, max.to_string());
+        }
+    }
+
+    #[test]
+    fn sysfs_skips_leds_without_write_permission() {
+        let mock = Arc::new(MockSysfsTransport::new());
+        for name in ["a", "b"] {
+            mock.add_device(SysfsLedDevice {
+                name: name.into(),
+                path: format!("/sys/class/leds/{name}"),
+                max_brightness: 255,
+                multi_index: vec!["red".into(), "green".into(), "blue".into()],
+            });
+        }
+        mock.set_read_only("/sys/class/leds/a");
+        let ctrls = SysfsLedsDriver::detect(mock).unwrap();
+        assert_eq!(ctrls.len(), 1);
+        assert_eq!(ctrls[0].info().location, "/sys/class/leds/b");
     }
 }

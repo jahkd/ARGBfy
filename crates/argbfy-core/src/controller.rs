@@ -184,6 +184,16 @@ pub struct DeviceInfo {
 impl DeviceInfo {
     /// Stable config key used for persisting zone sizes across restarts.
     pub fn config_key(&self) -> String {
+        // Version 1.3.0 changed the zone list of these drivers. An older saved
+        // size would go to a different header, so the key is different too.
+        let layout = match self.driver.as_str() {
+            "msi-mystic-light" | "gigabyte-rgb-fusion2" => ":zones-2",
+            _ => "",
+        };
+        format!("{}{layout}", self.device_key())
+    }
+
+    fn device_key(&self) -> String {
         if !self.serial.is_empty() {
             format!(
                 "{:04x}:{:04x}:{}",
@@ -239,6 +249,15 @@ pub trait RgbController: Send {
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()>;
 
+    /// Set the colors of some zones. A controller that sends all zones in one
+    /// update must override this function, so it sends the update one time only.
+    fn set_zones(&mut self, zones: &[(usize, Vec<Rgb>)]) -> Result<()> {
+        for (zone_idx, colors) in zones {
+            self.set_zone_leds(*zone_idx, colors)?;
+        }
+        Ok(())
+    }
+
     fn set_all_leds(&mut self, colors: &[Rgb]) -> Result<()> {
         let mut offset = 0;
         let zone_counts: Vec<usize> = self.zones().iter().map(|z| z.leds_count).collect();
@@ -278,5 +297,32 @@ pub trait RgbController: Send {
             active_mode: self.active_mode(),
             total_leds: self.total_leds(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mainboards_with_a_new_zone_list_do_not_use_old_zone_sizes() {
+        let key = |driver: &str| {
+            DeviceInfo {
+                driver: driver.into(),
+                name: String::new(),
+                description: String::new(),
+                device_type: DeviceType::Motherboard,
+                vendor: String::new(),
+                vendor_id: 0x1462,
+                product_id: 0x7D25,
+                firmware: String::new(),
+                serial: "s".into(),
+                location: String::new(),
+            }
+            .config_key()
+        };
+        assert_eq!(key("asus-aura-usb"), "1462:7d25:s");
+        assert_eq!(key("msi-mystic-light"), "1462:7d25:s:zones-2");
+        assert_eq!(key("gigabyte-rgb-fusion2"), "1462:7d25:s:zones-2");
     }
 }

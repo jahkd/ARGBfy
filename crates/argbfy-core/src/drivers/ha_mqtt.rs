@@ -69,6 +69,28 @@ pub fn build_mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
     pkt
 }
 
+/// Check a CONNACK packet (MQTT 3.1.1, section 3.2).
+fn check_connack(pkt: &[u8; 4]) -> Result<()> {
+    if pkt[0] != 0x20 || pkt[1] != 0x02 {
+        return Err(ControllerError::Protocol(
+            "the MQTT broker did not send a CONNACK packet".into(),
+        ));
+    }
+    let reason = match pkt[3] {
+        0 => return Ok(()),
+        1 => "unacceptable protocol version",
+        2 => "client identifier rejected",
+        3 => "server unavailable",
+        4 => "bad user name or password",
+        5 => "not authorized",
+        _ => "unknown reason",
+    };
+    Err(ControllerError::Network(format!(
+        "the MQTT broker refused the connection: code {} ({reason})",
+        pkt[3]
+    )))
+}
+
 pub struct HaMqttDriver;
 
 impl HaMqttDriver {
@@ -153,6 +175,10 @@ impl HaMqttController {
             &self.username,
             &self.password,
         ))?;
+        // The broker discards the PUBLISH packet when it refuses the login.
+        let mut connack = [0u8; 4];
+        stream.read_exact(&mut connack)?;
+        check_connack(&connack)?;
         stream.write_all(&build_mqtt_publish(&self.command_topic, payload.as_bytes()))?;
         stream.write_all(&[0xE0, 0x00])?; // DISCONNECT
         Ok(())
@@ -224,6 +250,7 @@ mod tests {
     fn ha_mqtt_publishes_connect_publish_disconnect() {
         let mock = Arc::new(MockTcpTransport::new());
         let stream = MockTcpStream::new();
+        stream.push_read_bytes(vec![0x20, 0x02, 0x00, 0x00]);
         mock.add_endpoint("192.168.1.10:1883", stream.clone());
         let ep = HaMqttEndpoint {
             host: "192.168.1.10".into(),
@@ -243,5 +270,39 @@ mod tests {
         assert!(pub_str.contains("homeassistant/light/matter_strip/set"));
         assert!(pub_str.contains(r#""r":10,"g":200,"b":50"#));
         assert_eq!(pkts[2], vec![0xE0, 0x00]); // DISCONNECT
+    }
+
+    #[test]
+    fn ha_mqtt_reports_a_refused_login() {
+        for (reply, text) in [
+            (vec![0x20, 0x02, 0x00, 0x05], "code 5 (not authorized)"),
+            (vec![0x20, 0x02, 0x00, 0x04], "code 4 (bad user name"),
+            (vec![0x30, 0x02, 0x00, 0x00], "CONNACK"),
+            (vec![], "EOF"),
+        ] {
+            let mock = Arc::new(MockTcpTransport::new());
+            let stream = MockTcpStream::new();
+            if !reply.is_empty() {
+                stream.push_read_bytes(reply);
+            }
+            mock.add_endpoint("192.168.1.10:1883", stream.clone());
+            let ep = HaMqttEndpoint {
+                host: "192.168.1.10".into(),
+                port: 1883,
+                username: "argbfy".into(),
+                password: "SECRETPW".into(),
+                command_topic: "light/set".into(),
+                name: String::new(),
+            };
+            let mut ctrl = HaMqttDriver::connect(&ep, mock);
+            let err = ctrl
+                .set_zone_leds(0, &[Rgb::new(10, 200, 50)])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(text), "{err}");
+            assert!(!err.contains("SECRETPW"));
+            // The driver does not publish after a refused login.
+            assert_eq!(stream.written_packets().len(), 1);
+        }
     }
 }

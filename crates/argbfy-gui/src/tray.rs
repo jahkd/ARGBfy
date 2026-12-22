@@ -1,12 +1,18 @@
 //! Ubuntu GNOME top-bar status icon (StatusNotifierItem via ksni).
 
-use crate::backend::{Backend, Target};
+use crate::backend::{Backend, Status, Target};
 use crate::icons::tray_pixmaps;
 use crate::instance;
+use crate::worker::{Command, Event, Worker};
 use argbfy_core::config::AppConfig;
 use argbfy_core::profile::{group_profiles, list_profiles, Profile};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{MenuItem, Tray};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 const LUMINOSITY_STEPS: &[(u8, &str)] = &[
     (100, "100%"),
@@ -18,55 +24,66 @@ const LUMINOSITY_STEPS: &[(u8, &str)] = &[
 ];
 
 pub struct ArgbfyTray {
-    backend: Backend,
+    /// Requests can block for seconds, so the menu never does them itself.
+    worker: Worker,
     profiles: Vec<Profile>,
     active_profile: Option<String>,
     luminosity: u8,
-    daemon: bool,
+    /// Sequence number of the newest luminosity command.
+    luminosity_seq: u64,
     devices: usize,
+    busy: bool,
 }
 
 impl ArgbfyTray {
-    pub fn new() -> Self {
-        let mut tray = Self {
-            backend: Backend::new(),
-            profiles: Vec::new(),
+    fn new(worker: Worker) -> Self {
+        Self {
+            worker,
+            profiles: ordered_profiles(),
             active_profile: None,
-            luminosity: 100,
-            daemon: false,
+            luminosity: AppConfig::load().default_luminosity.min(100),
+            luminosity_seq: 0,
             devices: 0,
-        };
-        tray.refresh();
-        tray
+            busy: false,
+        }
     }
 
-    fn refresh(&mut self) {
-        let st = self.backend.status();
-        self.daemon = st.daemon;
+    fn show_status(&mut self, seq: u64, st: Status) {
+        self.busy = st.busy;
         self.devices = st.devices.len();
         self.active_profile = st.active_profile;
-        self.luminosity = st.luminosity;
+        // An older status must not undo a step that the user selected later.
+        if seq >= self.luminosity_seq {
+            self.luminosity = st.luminosity;
+        }
         self.profiles = ordered_profiles();
     }
 
     fn apply(&mut self, name: &str) {
-        let curve = AppConfig::load().luminosity_curve;
-        let lum = self.luminosity;
-        if let Err(e) = self
-            .backend
-            .apply_profile(name, Some(lum), curve, Target::All)
-        {
-            eprintln!("argbfy-gui: {e}");
-        }
-        self.active_profile = Some(name.to_string());
+        self.worker.send(Command::ApplyProfile {
+            name: name.to_string(),
+            luminosity: Some(self.luminosity),
+            curve: AppConfig::load().luminosity_curve,
+            target: Target::All,
+        });
     }
 
-    fn set_luminosity(&mut self, lum: u8) {
-        let curve = AppConfig::load().luminosity_curve;
-        if let Err(e) = self.backend.set_luminosity(lum, curve) {
-            eprintln!("argbfy-gui: {e}");
-        }
-        self.luminosity = lum;
+    fn lights_off(&mut self) {
+        self.worker.send(Command::ApplyProfile {
+            name: "Dark Zero".into(),
+            luminosity: None,
+            curve: AppConfig::load().luminosity_curve,
+            target: Target::All,
+        });
+    }
+
+    fn set_luminosity(&mut self, luminosity: u8) {
+        self.luminosity = luminosity;
+        self.luminosity_seq = self.worker.send(Command::SetLuminosity {
+            luminosity,
+            curve: AppConfig::load().luminosity_curve,
+            live: false,
+        });
     }
 }
 
@@ -132,11 +149,12 @@ impl Tray for ArgbfyTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let header = format!(
-            "{}  |  {}%  |  {} controller{}",
+            "{}  |  {}%  |  {} controller{}{}",
             self.active_profile.as_deref().unwrap_or("No profile"),
             self.luminosity,
             self.devices,
-            if self.devices == 1 { "" } else { "s" }
+            if self.devices == 1 { "" } else { "s" },
+            if self.busy { "  |  daemon busy" } else { "" }
         );
 
         let mut profile_items: Vec<MenuItem<Self>> = Vec::new();
@@ -215,16 +233,7 @@ impl Tray for ArgbfyTray {
             MenuItem::Separator,
             StandardItem {
                 label: "Lights Off (Dark Zero)".into(),
-                activate: Box::new(|this: &mut Self| {
-                    let curve = AppConfig::load().luminosity_curve;
-                    if let Err(e) =
-                        this.backend
-                            .apply_profile("Dark Zero", None, curve, Target::All)
-                    {
-                        eprintln!("argbfy-gui: {e}");
-                    }
-                    this.active_profile = Some("Dark Zero".into());
-                }),
+                activate: Box::new(|this: &mut Self| this.lights_off()),
                 ..Default::default()
             }
             .into(),
@@ -232,10 +241,7 @@ impl Tray for ArgbfyTray {
                 label: "Reload Controllers".into(),
                 icon_name: "view-refresh".into(),
                 activate: Box::new(|this: &mut Self| {
-                    if let Err(e) = this.backend.reload() {
-                        eprintln!("argbfy-gui: {e}");
-                    }
-                    this.refresh();
+                    this.worker.send(Command::Reload);
                 }),
                 ..Default::default()
             }
@@ -269,19 +275,46 @@ pub fn run_tray() -> Result<(), String> {
         return Ok(());
     };
     instance::serve_tray(listener);
-    let tray = ArgbfyTray::new();
-    let handle = tray
+    let (tx, events) = std::sync::mpsc::channel();
+    let mut worker = Worker::spawn(Backend::new, move |e| {
+        let _ = tx.send(e);
+    })
+    .map_err(|e| format!("cannot start the backend thread: {e}"))?;
+    worker.send(Command::Refresh);
+    let handle = ArgbfyTray::new(worker)
         .assume_sni_available(true)
         .spawn()
         .map_err(|e| format!("failed to register status icon: {e}"))?;
 
-    // Periodically refresh state so checkmarks follow changes made by the GUI or CLI.
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        if handle.is_closed() {
-            break;
+    // Refresh the state periodically so checkmarks follow changes made by the
+    // GUI or CLI. Wait for each status before the next request.
+    let mut next_refresh = None;
+    while !handle.is_closed() {
+        match events.recv_timeout(POLL_INTERVAL) {
+            Ok(Event::Status { seq, status }) => {
+                handle.update(|t: &mut ArgbfyTray| t.show_status(seq, status));
+                next_refresh = Some(Instant::now() + REFRESH_INTERVAL);
+            }
+            Ok(Event::Done { result, .. }) => match result {
+                Ok(out) => {
+                    for w in out.warnings {
+                        eprintln!("argbfy-gui: {w}");
+                    }
+                }
+                Err(e) => eprintln!("argbfy-gui: {e}"),
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                instance::cleanup_tray_socket();
+                return Err("the backend thread stopped".into());
+            }
         }
-        handle.update(|t: &mut ArgbfyTray| t.refresh());
+        if next_refresh.is_some_and(|t| Instant::now() >= t) {
+            next_refresh = None;
+            handle.update(|t: &mut ArgbfyTray| {
+                t.worker.send(Command::Refresh);
+            });
+        }
     }
     instance::cleanup_tray_socket();
     Ok(())
@@ -291,6 +324,45 @@ pub fn run_tray() -> Result<(), String> {
 mod tests {
     use super::*;
     use argbfy_core::profile::builtin_profiles;
+
+    type Commands = std::sync::mpsc::Receiver<(u64, Command)>;
+
+    fn test_tray() -> (ArgbfyTray, Commands) {
+        let (worker, commands) = Worker::detached();
+        let tray = ArgbfyTray {
+            worker,
+            profiles: builtin_profiles(),
+            active_profile: None,
+            luminosity: 100,
+            luminosity_seq: 0,
+            devices: 0,
+            busy: false,
+        };
+        (tray, commands)
+    }
+
+    #[test]
+    fn tray_actions_queue_commands_and_ignore_an_older_luminosity() {
+        let (mut tray, commands) = test_tray();
+        tray.set_luminosity(25);
+        let (seq, command) = commands.try_recv().unwrap();
+        assert!(matches!(
+            command,
+            Command::SetLuminosity {
+                luminosity: 25,
+                live: false,
+                ..
+            }
+        ));
+        let old = Status {
+            luminosity: 100,
+            ..Status::default()
+        };
+        tray.show_status(seq - 1, old.clone());
+        assert_eq!(tray.luminosity, 25);
+        tray.show_status(seq, old);
+        assert_eq!(tray.luminosity, 100);
+    }
 
     #[test]
     fn tray_groups_one_submenu_per_category_in_display_order() {
@@ -344,14 +416,7 @@ mod tests {
 
     #[test]
     fn tray_menu_includes_check_for_updates_item() {
-        let tray = ArgbfyTray {
-            backend: Backend::new(),
-            profiles: builtin_profiles(),
-            active_profile: None,
-            luminosity: 100,
-            daemon: false,
-            devices: 0,
-        };
+        let (tray, _commands) = test_tray();
         let items = tray.menu();
         let has_check_updates = items.iter().any(|item| match item {
             MenuItem::Standard(std_item) => std_item.label == "Check for Updates",

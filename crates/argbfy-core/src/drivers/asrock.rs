@@ -1,29 +1,51 @@
 //! ASRock Polychrome USB (26CE:01A2 / 01A6) and Polychrome v2 SMBus (0x6A) drivers.
+//!
+//! USB reference: OpenRGB `Controllers/ASRockPolychromeUSBController/`
+//! (https://gitlab.com/CalcProgrammer1/OpenRGB).
 
 use crate::color::Rgb;
 use crate::controller::{
     ControllerError, DeviceInfo, DeviceType, Mode, Result, RgbController, Zone, ZoneType,
 };
+use crate::drivers::hid_common::{
+    check_zone, device_info, drain_input, fill, find_supported, mode_at, not_identified, resize,
+    usb, zone, DEFAULT_EFFECT_COLOR,
+};
 use crate::drivers::{DriverDescriptor, HidDriverPlugin, SupportedDevice};
 use crate::transport::{HidDeviceHandle, HidDeviceInfo, HidTransport, SmbusBus};
 
 pub const ASROCK_VID: u16 = 0x26CE;
-const POLYCHROME_USB_SET_ZONE: u8 = 0x10;
-const POLYCHROME_USB_COMMIT: u8 = 0x12;
+const USB_PACKET_LEN: usize = 65;
+const USB_REPLY_LEN: usize = 64;
+const USB_REPLY_TIMEOUT_MS: i32 = 500;
+const USB_SET_ZONE: u8 = 0x10;
+const USB_READ_HEADER: u8 = 0x14;
+const USB_CFG_ZONE_MASK: u8 = 0x01;
+const USB_CFG_LED_COUNT: u8 = 0x02;
+const USB_CFG_RG_SWAP: u8 = 0x03;
+const USB_ZONE_NOT_PRESENT: u8 = 0x1E;
+const USB_MODE_STATIC: u8 = 0x01;
+const USB_EFFECT_SPEED: u8 = 0xE0;
+
+const USB_ZONE_NAMES: [&str; 8] = [
+    "RGB LED 1 Header",
+    "RGB LED 2 Header",
+    "Addressable Header 1",
+    "Addressable Header 2",
+    "PCH",
+    "IO Cover",
+    "PCB",
+    "Addressable Header 3/Audio",
+];
 
 const SUPPORTED: &[SupportedDevice] = &[
-    SupportedDevice {
-        vendor: "ASRock",
-        model: "ASRock Polychrome USB",
-        vendor_id: 0x26CE,
-        product_id: 0x01A2,
-    },
-    SupportedDevice {
-        vendor: "ASRock",
-        model: "ASRock Deskmini Addressable LED Strip",
-        vendor_id: 0x26CE,
-        product_id: 0x01A6,
-    },
+    usb("ASRock", "ASRock Polychrome USB", ASROCK_VID, 0x01A2),
+    usb(
+        "ASRock",
+        "ASRock Deskmini Addressable LED Strip",
+        ASROCK_VID,
+        0x01A6,
+    ),
 ];
 
 pub struct AsrockUsbDriver;
@@ -39,9 +61,7 @@ impl HidDriverPlugin for AsrockUsbDriver {
     }
 
     fn matches(&self, dev: &HidDeviceInfo) -> bool {
-        SUPPORTED
-            .iter()
-            .any(|s| s.vendor_id == dev.vendor_id && s.product_id == dev.product_id)
+        find_supported(SUPPORTED, dev).is_some()
     }
 
     fn open(
@@ -50,58 +70,112 @@ impl HidDriverPlugin for AsrockUsbDriver {
         transport: &dyn HidTransport,
     ) -> Result<Box<dyn RgbController>> {
         let handle = transport.open_path(&dev.path)?;
-        let model = SUPPORTED
-            .iter()
-            .find(|s| s.vendor_id == dev.vendor_id && s.product_id == dev.product_id)
-            .map(|s| s.model.to_string())
-            .unwrap_or_else(|| "ASRock Polychrome USB".into());
-        Ok(Box::new(AsrockUsbController {
-            handle,
-            info: DeviceInfo {
-                driver: "asrock-polychrome-usb".into(),
-                vendor: "ASRock".into(),
-                name: model,
-                description: "ASRock Polychrome USB motherboard controller".into(),
-                device_type: DeviceType::Motherboard,
-                vendor_id: dev.vendor_id,
-                product_id: dev.product_id,
-                firmware: String::new(),
-                serial: dev.serial_number.clone(),
-                location: dev.path.clone(),
-            },
-            zones: vec![Zone {
-                name: "Motherboard".into(),
-                zone_type: ZoneType::Single,
-                leds_count: 1,
-                leds_min: 1,
-                leds_max: 1,
-            }],
-            modes: vec![Mode::direct(1)],
-            active_mode: 0,
-        }))
+        Ok(Box::new(AsrockUsbController::new(dev, handle)?))
     }
+}
+
+/// Hardware data of one zone.
+struct UsbZone {
+    id: u8,
+    /// The header swaps red and green, so the packet has R, G, B order.
+    rg_swap: bool,
 }
 
 pub struct AsrockUsbController {
     handle: Box<dyn HidDeviceHandle>,
     info: DeviceInfo,
     zones: Vec<Zone>,
+    hw_zones: Vec<UsbZone>,
     modes: Vec<Mode>,
     active_mode: usize,
 }
 
+/// Reads one configuration table. The table data starts at byte 4 of the reply.
+fn read_config(handle: &mut dyn HidDeviceHandle, table: u8) -> Result<[u8; 8]> {
+    drain_input(handle);
+    let mut pkt = [0u8; USB_PACKET_LEN];
+    pkt[1] = USB_READ_HEADER;
+    pkt[3] = table;
+    handle.write(&pkt)?;
+    let mut reply = [0u8; USB_REPLY_LEN];
+    if handle.read_timeout(&mut reply, USB_REPLY_TIMEOUT_MS)? < 12 {
+        return Err(not_identified(
+            "ASRock Polychrome USB",
+            "no reply to a configuration request",
+        ));
+    }
+    let mut data = [0u8; 8];
+    data.copy_from_slice(&reply[4..12]);
+    Ok(data)
+}
+
 impl AsrockUsbController {
-    fn write_static(&mut self, color: Rgb) -> Result<()> {
-        let mut pkt = [0u8; 65];
-        pkt[1] = POLYCHROME_USB_SET_ZONE;
-        pkt[4] = 0x01;
-        pkt[5] = color.r;
-        pkt[6] = color.g;
+    /// Reads the zone tables. Fails when the controller does not reply or has no zones.
+    pub fn new(dev: &HidDeviceInfo, mut handle: Box<dyn HidDeviceHandle>) -> Result<Self> {
+        let model = find_supported(SUPPORTED, dev).map_or("ASRock Polychrome USB", |d| d.model);
+        let counts = read_config(handle.as_mut(), USB_CFG_LED_COUNT)?;
+        let swap = read_config(handle.as_mut(), USB_CFG_RG_SWAP)?[0];
+        let mask = read_config(handle.as_mut(), USB_CFG_ZONE_MASK)?[0];
+
+        let mut zones = Vec::new();
+        let mut hw_zones = Vec::new();
+        for (id, (name, count)) in USB_ZONE_NAMES.iter().zip(counts).enumerate() {
+            let bit = 1u8 << id;
+            if count != 0 && count != USB_ZONE_NOT_PRESENT && mask & bit != 0 {
+                zones.push(zone(*name, 1, 1, 1));
+                hw_zones.push(UsbZone {
+                    id: id as u8,
+                    rg_swap: swap & bit != 0,
+                });
+            }
+        }
+        if zones.is_empty() {
+            return Err(not_identified(model, "the controller reports no zones"));
+        }
+
+        Ok(Self {
+            handle,
+            info: device_info(
+                dev,
+                "asrock-polychrome-usb",
+                "ASRock",
+                model.into(),
+                "ASRock Polychrome USB motherboard controller",
+                DeviceType::Motherboard,
+                String::new(),
+            ),
+            zones,
+            hw_zones,
+            modes: vec![
+                Mode::direct(u16::from(USB_MODE_STATIC)),
+                Mode::hardware_effect("Static", u16::from(USB_MODE_STATIC), true),
+                Mode::hardware_effect("Breathing", 0x02, true),
+                Mode::hardware_effect("Spectrum Cycle", 0x04, false),
+                Mode::hardware_effect("Off", 0x00, false),
+            ],
+            active_mode: 0,
+        })
+    }
+
+    /// Sets one zone. The controller keeps the setting until the next power cycle.
+    /// This driver does not send the commit command, because it writes to flash.
+    fn write_zone(&mut self, zone_idx: usize, mode: u8, color: Rgb) -> Result<()> {
+        let hw = &self.hw_zones[zone_idx];
+        let mut pkt = [0u8; USB_PACKET_LEN];
+        pkt[1] = USB_SET_ZONE;
+        pkt[3] = hw.id;
+        pkt[4] = mode;
+        (pkt[5], pkt[6]) = if hw.rg_swap {
+            (color.r, color.g)
+        } else {
+            (color.g, color.r)
+        };
         pkt[7] = color.b;
+        pkt[8] = USB_EFFECT_SPEED;
+        pkt[9] = 0xFF;
         self.handle.write(&pkt)?;
-        let mut commit = [0u8; 65];
-        commit[1] = POLYCHROME_USB_COMMIT;
-        self.handle.write(&commit)?;
+        let mut reply = [0u8; USB_REPLY_LEN];
+        self.handle.read_timeout(&mut reply, USB_REPLY_TIMEOUT_MS)?;
         Ok(())
     }
 }
@@ -121,37 +195,35 @@ impl RgbController for AsrockUsbController {
     }
 
     fn resize_zone(&mut self, zone_idx: usize, new_size: usize) -> Result<()> {
-        Err(ControllerError::InvalidZoneSize {
-            zone: self
-                .zones
-                .get(zone_idx)
-                .map(|z| z.name.clone())
-                .unwrap_or_default(),
-            size: new_size,
-            min: 1,
-            max: 1,
-        })
+        resize(&mut self.zones, zone_idx, new_size)
     }
 
     fn set_mode(&mut self, mode_idx: usize, color: Option<Rgb>, _b: Option<u8>) -> Result<()> {
-        if mode_idx >= self.modes.len() {
-            return Err(ControllerError::UnsupportedMode(
-                mode_idx.to_string(),
-                self.info.name.clone(),
-            ));
+        let mode = mode_at(&self.modes, mode_idx, &self.info.name)?;
+        if mode.capabilities.per_led {
+            self.active_mode = mode_idx;
+            return color.map_or(Ok(()), |c| fill(self, c));
+        }
+        let color = if mode.capabilities.mode_specific_color {
+            color.unwrap_or(DEFAULT_EFFECT_COLOR)
+        } else {
+            Rgb::BLACK
+        };
+        for zone_idx in 0..self.zones.len() {
+            self.write_zone(zone_idx, mode.value as u8, color)?;
         }
         self.active_mode = mode_idx;
-        if let Some(c) = color {
-            return self.write_static(c);
-        }
         Ok(())
     }
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
-        if zone_idx != 0 {
-            return Err(ControllerError::InvalidZone(zone_idx, 1));
-        }
-        self.write_static(colors.first().copied().unwrap_or(Rgb::BLACK))
+        check_zone(&self.zones, zone_idx)?;
+        let Some(color) = colors.first() else {
+            return Ok(());
+        };
+        self.write_zone(zone_idx, USB_MODE_STATIC, *color)?;
+        self.active_mode = 0;
+        Ok(())
     }
 }
 
@@ -296,34 +368,77 @@ impl RgbController for AsrockSmbusController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{MockHidHandle, MockHidTransport, MockSmbusBus, SmbusBusInfo, SmbusOp};
+    use crate::drivers::hid_common::{packet, test_device};
+    use crate::transport::{MockHidHandle, MockSmbusBus, SmbusBusInfo, SmbusOp};
+
+    // Golden packets: OpenRGB ASRockPolychromeUSBController.cpp, ReadConfigTables
+    // and WriteZone.
+    fn open_usb(
+        counts: [u8; 8],
+        swap: u8,
+        mask: u8,
+    ) -> (Result<AsrockUsbController>, MockHidHandle) {
+        let handle = MockHidHandle::new();
+        for data in [&counts[..], &[swap], &[mask]] {
+            handle.push_read_response(packet(64, &[(4, data)]));
+        }
+        let dev = test_device(ASROCK_VID, 0x01A2, 0, 0, 0);
+        let ctrl = AsrockUsbController::new(&dev, Box::new(handle.clone()));
+        (ctrl, handle)
+    }
 
     #[test]
-    fn asrock_usb_and_smbus_write_expected_packets() {
-        let mut tr = MockHidTransport::new();
-        let handle = MockHidHandle::new();
-        tr.add_device(
-            HidDeviceInfo {
-                path: "/dev/hidraw15".into(),
-                vendor_id: ASROCK_VID,
-                product_id: 0x01A2,
-                serial_number: "ASR1".into(),
-                manufacturer: "ASRock".into(),
-                product: "ASRock Polychrome USB".into(),
-                interface_number: 0,
-                usage_page: 0xFF00,
-                usage: 0x0001,
-            },
-            handle.clone(),
+    fn usb_reads_the_zone_tables_and_skips_absent_zones() {
+        let (ctrl, handle) = open_usb([1, 0x1E, 60, 60, 1, 0, 1, 0x1E], 0, 0b1101_0101);
+        let names: Vec<String> = ctrl.unwrap().zones.iter().map(|z| z.name.clone()).collect();
+        assert_eq!(
+            names,
+            ["RGB LED 1 Header", "Addressable Header 1", "PCH", "PCB"]
         );
-        let devs = tr.enumerate().unwrap();
-        let mut ctrl = AsrockUsbDriver.open(&devs[0], &tr).unwrap();
-        ctrl.set_all_leds(&[Rgb::new(0x11, 0x22, 0x33)]).unwrap();
-        let writes = handle.recorded_writes();
-        assert_eq!(writes.len(), 2);
-        assert_eq!(&writes[0][5..8], &[0x11, 0x22, 0x33]);
-        assert_eq!(writes[1][1], POLYCHROME_USB_COMMIT);
+        assert_eq!(
+            handle.recorded_writes(),
+            [
+                packet(65, &[(1, &[0x14, 0, 0x02])]),
+                packet(65, &[(1, &[0x14, 0, 0x03])]),
+                packet(65, &[(1, &[0x14, 0, 0x01])]),
+            ]
+        );
+    }
 
+    #[test]
+    fn usb_writes_each_zone_with_its_color_order() {
+        let (ctrl, handle) = open_usb([1, 0x1E, 60, 0x1E, 1, 0x1E, 0x1E, 0x1E], 0b100, 0xFF);
+        let mut ctrl = ctrl.unwrap();
+        ctrl.set_all_leds(&[Rgb::new(0x11, 0x22, 0x33); 3]).unwrap();
+        assert_eq!(
+            handle.recorded_writes()[3..],
+            [
+                packet(65, &[(1, &[0x10, 0, 0, 1, 0x22, 0x11, 0x33, 0xE0, 0xFF])]),
+                packet(65, &[(1, &[0x10, 0, 2, 1, 0x11, 0x22, 0x33, 0xE0, 0xFF])]),
+                packet(65, &[(1, &[0x10, 0, 4, 1, 0x22, 0x11, 0x33, 0xE0, 0xFF])]),
+            ]
+        );
+        let breathing = ctrl.find_mode("Breathing").unwrap();
+        ctrl.set_mode(breathing, Some(Rgb::new(1, 2, 3)), None)
+            .unwrap();
+        assert_eq!(
+            handle.recorded_writes()[8],
+            packet(65, &[(1, &[0x10, 0, 4, 2, 2, 1, 3, 0xE0, 0xFF])])
+        );
+    }
+
+    #[test]
+    fn usb_refuses_a_controller_that_does_not_identify_itself() {
+        assert!(open_usb([0x1E; 8], 0, 0xFF).0.is_err());
+        assert!(open_usb([1; 8], 0, 0).0.is_err());
+        let silent = MockHidHandle::new();
+        let dev = test_device(ASROCK_VID, 0x01A2, 0, 0, 0);
+        assert!(AsrockUsbController::new(&dev, Box::new(silent.clone())).is_err());
+        assert_eq!(silent.recorded_writes().len(), 1);
+    }
+
+    #[test]
+    fn asrock_smbus_writes_expected_block() {
         let bus_info = SmbusBusInfo {
             bus_id: 0,
             name: "SMBus PIIX4".into(),

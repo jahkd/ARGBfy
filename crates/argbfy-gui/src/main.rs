@@ -9,11 +9,13 @@
 mod backend;
 mod icons;
 mod instance;
+mod system;
 #[cfg(target_os = "linux")]
 mod tray;
 mod ui;
 #[cfg(target_os = "windows")]
 mod win_daemon;
+mod worker;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

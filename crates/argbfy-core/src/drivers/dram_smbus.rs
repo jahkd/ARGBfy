@@ -1,21 +1,22 @@
 //! SMBus DRAM RGB drivers:
 //! - Corsair Vengeance / Dominator SMBus DRAM (0x58..=0x5F, 0xA0..0xAF == 0xBA)
-//! - Crucial Ballistix SMBus DRAM (0x20..=0x27, 0x39..=0x3F, 0x1030 == "Micron")
-//! - Kingston Fury DDR4/DDR5 SMBus DRAM (0x58..=0x67, reg 0x06 model ID)
+//! - Crucial Ballistix SMBus DRAM (0x20..=0x23, 0x39..=0x3C, text "Micron")
+//! - Kingston Fury DDR4 (0x58..=0x5F) and DDR5 (0x60..=0x67), with a Kingston SPD
 
 use crate::color::Rgb;
 use crate::controller::{
     ControllerError, DeviceInfo, DeviceType, Mode, Result, RgbController, Zone, ZoneType,
 };
-use crate::drivers::ene_smbus::is_chipset_smbus;
+use crate::drivers::ene_smbus::{has_ene_register_pattern, is_chipset_smbus};
 use crate::drivers::DriverDescriptor;
 use crate::transport::SmbusBus;
+use std::time::Duration;
 
 pub fn descriptor_corsair_dram() -> DriverDescriptor {
     DriverDescriptor {
         id: "corsair-dram-smbus",
         vendor: "Corsair",
-        protocol: "SMBus/I2C Vengeance / Dominator DRAM (opt-in)",
+        protocol: "SMBus/I2C Vengeance / Dominator DRAM (Linux, opt-in)",
         devices: Vec::new(),
     }
 }
@@ -24,7 +25,7 @@ pub fn descriptor_crucial_dram() -> DriverDescriptor {
     DriverDescriptor {
         id: "crucial-dram-smbus",
         vendor: "Crucial",
-        protocol: "SMBus/I2C Ballistix DRAM (opt-in)",
+        protocol: "SMBus/I2C Ballistix DRAM (Linux, opt-in)",
         devices: Vec::new(),
     }
 }
@@ -33,7 +34,7 @@ pub fn descriptor_kingston_fury() -> DriverDescriptor {
     DriverDescriptor {
         id: "kingston-fury-smbus",
         vendor: "Kingston",
-        protocol: "SMBus/I2C Fury DDR4/DDR5 DRAM (opt-in)",
+        protocol: "SMBus/I2C Fury DDR4/DDR5 DRAM (Linux, opt-in)",
         devices: Vec::new(),
     }
 }
@@ -198,18 +199,17 @@ pub fn probe_crucial_dram(bus: &mut dyn SmbusBus) -> Vec<u8> {
     }
     let mut found = Vec::new();
     for &addr in CRUCIAL_PROBE_ADDRS {
-        let mut sig = [0u8; 6];
-        let mut ok = true;
-        for (i, slot) in sig.iter_mut().enumerate() {
-            match crucial_read_reg(bus, addr, 0x1030 + i as u16) {
-                Ok(b) => *slot = b,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
+        // The text check below selects a register, and that is a write. Do it only after
+        // the read-only pattern check.
+        if !has_ene_register_pattern(bus, addr) {
+            continue;
         }
-        if ok && &sig == b"Micron" {
+        let has_text = |bus: &mut dyn SmbusBus, start: u16| {
+            (start..)
+                .zip(*b"Micron")
+                .all(|(reg, letter)| crucial_read_reg(bus, addr, reg).ok() == Some(letter))
+        };
+        if has_text(bus, 0x1025) || has_text(bus, 0x1030) {
             found.push(addr);
         }
     }
@@ -332,25 +332,98 @@ impl RgbController for CrucialDramController {
 const FURY_REG_MODEL: u8 = 0x06;
 const FURY_REG_APPLY: u8 = 0x08;
 const FURY_REG_MODE: u8 = 0x09;
+const FURY_REG_BRIGHTNESS: u8 = 0x20;
 const FURY_REG_BASE_RED: u8 = 0x50;
 const FURY_BEGIN_TRANSFER: u8 = 0x53;
 const FURY_END_TRANSFER: u8 = 0x44;
 const FURY_MODE_DIRECT: u8 = 0x10;
+const FURY_BRIGHTNESS_MAX: u8 = 100;
+/// The controller needs this time after a begin or end command.
+const FURY_DELAY: Duration = Duration::from_millis(10);
 
-const FURY_KNOWN_MODELS: &[u8] = &[0x10, 0x11, 0x12, 0x15, 0x21, 0x23];
+const FURY_MODELS_DDR4: &[u8] = &[0x21, 0x23];
+const FURY_MODELS_DDR5: &[u8] = &[0x10, 0x11, 0x12, 0x15];
 
+/// Memory generation and module maker from SPD data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpdIdentity {
+    ddr5: bool,
+    kingston: bool,
+}
+
+fn spd_identity(spd: &[u8]) -> Option<SpdIdentity> {
+    // Byte 2 holds the memory type: 12 is DDR4 and 18 is DDR5.
+    let (ddr5, maker_at) = match spd.get(2)? {
+        12 => (false, 320),
+        18 => (true, 512),
+        _ => return None,
+    };
+    let maker = [*spd.get(maker_at)?, *spd.get(maker_at + 1)?];
+    // JEDEC maker codes of Kingston. DDR5 modules also use the third code.
+    // Bit 7 of the second byte is a parity bit.
+    let kingston = match (maker[0], maker[1] & 0x7F) {
+        (0x01, 0x18) | (0x30, 0x10) => true,
+        (0x30, 0x12) => ddr5,
+        _ => false,
+    };
+    Some(SpdIdentity { ddr5, kingston })
+}
+
+/// Fury DDR5 modules can hide the text in the RGB controller, but their SPD data shows the
+/// RGB model.
+fn spd_has_fury_ddr5_model(spd: &[u8]) -> bool {
+    let (Some(&variant), Some(&model)) = (spd.get(0x243), spd.get(0x244)) else {
+        return false;
+    };
+    match variant {
+        0 => matches!(model, 0x11 | 0x13 | 0x15),
+        1 => matches!(model, 0x10 | 0x13 | 0x15),
+        2 | 3 => matches!(model, 0x12 | 0x13 | 0x15),
+        _ => false,
+    }
+}
+
+/// Reads the text FURY and the model number from the RGB controller.
+fn fury_signature_ok(bus: &mut dyn SmbusBus, addr: u8, models: &[u8]) -> bool {
+    let mut high = |reg| bus.read_word_data(addr, reg).ok().map(|w| (w >> 8) as u8);
+    (1u8..).zip(*b"FURY").all(|(r, c)| high(r) == Some(c))
+        && high(FURY_REG_MODEL).is_some_and(|m| models.contains(&m))
+}
+
+/// Finds Kingston Fury modules. Returns the address and true for DDR5.
+///
+/// The controller answers only after a begin command. The probe sends this command only to
+/// the slot of a module that has a Kingston SPD. The SPD data comes from the kernel ee1004
+/// or spd5118 driver. Without this driver, the probe sends nothing.
 pub fn probe_kingston_fury(bus: &mut dyn SmbusBus) -> Vec<(u8, bool)> {
     if !is_chipset_smbus(bus.info()) {
         return Vec::new();
     }
     let mut found = Vec::new();
-    for addr in (0x58u8..=0x5F).chain(0x60u8..=0x67) {
-        if let Ok(word) = bus.read_word_data(addr, FURY_REG_MODEL) {
-            let model = ((word >> 8) & 0xFF) as u8;
-            if FURY_KNOWN_MODELS.contains(&model) {
-                let is_ddr5 = addr >= 0x60 || matches!(model, 0x10..=0x15);
-                found.push((addr, is_ddr5));
-            }
+    for slot in 0..8u8 {
+        let Some(spd) = bus.spd_data(slot) else {
+            continue;
+        };
+        let Some(id) = spd_identity(&spd).filter(|id| id.kingston) else {
+            continue;
+        };
+        let (addr, models) = if id.ddr5 {
+            (0x60 + slot, FURY_MODELS_DDR5)
+        } else {
+            (0x58 + slot, FURY_MODELS_DDR4)
+        };
+        if bus
+            .write_byte_data(addr, FURY_REG_APPLY, FURY_BEGIN_TRANSFER)
+            .is_err()
+        {
+            continue;
+        }
+        std::thread::sleep(FURY_DELAY);
+        let ok = (id.ddr5 && spd_has_fury_ddr5_model(&spd)) || fury_signature_ok(bus, addr, models);
+        let ended = bus.write_byte_data(addr, FURY_REG_APPLY, FURY_END_TRANSFER);
+        std::thread::sleep(FURY_DELAY);
+        if ok && ended.is_ok() {
+            found.push((addr, id.ddr5));
         }
     }
     found
@@ -359,6 +432,8 @@ pub fn probe_kingston_fury(bus: &mut dyn SmbusBus) -> Vec<(u8, bool)> {
 pub struct KingstonFuryController {
     bus: Box<dyn SmbusBus>,
     addr: u8,
+    /// True after the module received the direct mode.
+    ready: bool,
     info: DeviceInfo,
     zones: Vec<Zone>,
     modes: Vec<Mode>,
@@ -373,6 +448,7 @@ impl KingstonFuryController {
         Self {
             bus,
             addr,
+            ready: false,
             info: DeviceInfo {
                 driver: "kingston-fury-smbus".to_string(),
                 vendor: "Kingston".to_string(),
@@ -460,16 +536,25 @@ impl RgbController for KingstonFuryController {
         let max_leds = self.zones[0].leds_count;
         self.bus
             .write_byte_data(self.addr, FURY_REG_APPLY, FURY_BEGIN_TRANSFER)?;
-        self.bus
-            .write_byte_data(self.addr, FURY_REG_MODE, FURY_MODE_DIRECT)?;
+        std::thread::sleep(FURY_DELAY);
+        let mut regs = Vec::with_capacity(2 + max_leds * 3);
+        if !self.ready {
+            regs.push((FURY_REG_MODE, FURY_MODE_DIRECT));
+            regs.push((FURY_REG_BRIGHTNESS, FURY_BRIGHTNESS_MAX));
+        }
         for (i, c) in colors.iter().take(max_leds).enumerate() {
             let base = FURY_REG_BASE_RED + (i as u8 * 3);
-            self.bus.write_byte_data(self.addr, base, c.r)?;
-            self.bus.write_byte_data(self.addr, base + 1, c.g)?;
-            self.bus.write_byte_data(self.addr, base + 2, c.b)?;
+            regs.extend([(base, c.r), (base + 1, c.g), (base + 2, c.b)]);
         }
-        self.bus
-            .write_byte_data(self.addr, FURY_REG_APPLY, FURY_END_TRANSFER)
+        let sent = regs
+            .into_iter()
+            .try_for_each(|(reg, val)| self.bus.write_byte_data(self.addr, reg, val));
+        // Send the end command also after an error.
+        let ended = self
+            .bus
+            .write_byte_data(self.addr, FURY_REG_APPLY, FURY_END_TRANSFER);
+        self.ready = sent.is_ok() && ended.is_ok();
+        sent.and(ended)
     }
 }
 
@@ -520,7 +605,17 @@ mod tests {
     fn crucial_dram_detects_micron_signature_and_writes_led_0() {
         let mut bus = chipset_bus();
         bus.set_paged_bytes(0x20, 0x1030, b"Micron");
-        assert_eq!(probe_crucial_dram(&mut bus), vec![0x20]);
+        bus.set_paged_bytes(0x39, 0x1025, b"Micron");
+        // Without the register pattern, the probe must not write.
+        assert!(probe_crucial_dram(&mut bus).is_empty());
+        assert!(bus.recorded_writes().is_empty());
+        for (addr, i) in [0x20, 0x39]
+            .into_iter()
+            .flat_map(|a| (0..16).map(move |i| (a, i)))
+        {
+            bus.set_byte(addr, 0xA0 + i, i);
+        }
+        assert_eq!(probe_crucial_dram(&mut bus), vec![0x20, 0x39]);
         let mut ctrl = CrucialDramController::new(Box::new(bus.clone()), 0x20);
         ctrl.set_zone_leds(0, &[Rgb::new(0xAA, 0xBB, 0xCC)])
             .unwrap();
@@ -542,29 +637,91 @@ mod tests {
         }));
     }
 
+    fn spd(ddr5: bool, maker: [u8; 2]) -> Vec<u8> {
+        let mut spd = vec![0u8; if ddr5 { 1024 } else { 512 }];
+        spd[2] = if ddr5 { 18 } else { 12 };
+        let at = if ddr5 { 512 } else { 320 };
+        spd[at..at + 2].copy_from_slice(&maker);
+        spd
+    }
+
+    fn set_fury(bus: &MockSmbusBus, addr: u8, model: u8) {
+        for (reg, c) in (1u8..).zip(*b"FURY") {
+            bus.set_word(addr, reg, u16::from(c) << 8);
+        }
+        bus.set_word(addr, FURY_REG_MODEL, u16::from(model) << 8);
+    }
+
+    fn wb(addr: u8, reg: u8, val: u8) -> SmbusOp {
+        SmbusOp::WriteByte { addr, reg, val }
+    }
+
     #[test]
-    fn kingston_fury_detects_ddr5_model_and_brackets_transfer() {
+    fn kingston_fury_writes_nothing_without_a_kingston_spd() {
         let mut bus = chipset_bus();
-        bus.set_word(0x60, FURY_REG_MODEL, 0x1000); // Beast DDR5 (0x10 in high byte)
-        assert_eq!(probe_kingston_fury(&mut bus), vec![(0x60, true)]);
+        for slot in 0..8 {
+            set_fury(&bus, 0x58 + slot, 0x23);
+            set_fury(&bus, 0x60 + slot, 0x10);
+        }
+        assert!(probe_kingston_fury(&mut bus).is_empty());
+        bus.set_spd(0, spd(false, [0x04, 0xCD])); // G.Skill
+        bus.set_spd(1, spd(false, [0x30, 0x92])); // This code is valid for DDR5 only.
+        assert!(probe_kingston_fury(&mut bus).is_empty());
+        assert!(bus.recorded_ops().is_empty());
+    }
+
+    #[test]
+    fn kingston_fury_needs_the_text_and_a_model_of_the_same_generation() {
+        let mut bus = chipset_bus();
+        bus.set_spd(0, spd(false, [0x01, 0x98]));
+        set_fury(&bus, 0x58, 0x10); // DDR5 model at a DDR4 address
+        assert!(probe_kingston_fury(&mut bus).is_empty());
+        let pair = [wb(0x58, 0x08, 0x53), wb(0x58, 0x08, 0x44)];
+        assert_eq!(bus.recorded_writes(), pair);
+
+        set_fury(&bus, 0x58, 0x23);
+        assert_eq!(probe_kingston_fury(&mut bus), vec![(0x58, false)]);
+        bus.set_word(0x58, 1, 0);
+        bus.clear_ops();
+        assert!(probe_kingston_fury(&mut bus).is_empty());
+        assert_eq!(bus.recorded_writes(), pair);
+    }
+
+    #[test]
+    fn kingston_fury_ddr5_accepts_the_spd_model() {
+        let mut bus = chipset_bus();
+        let mut data = spd(true, [0x30, 0x92]);
+        data[0x243] = 0x01;
+        data[0x244] = 0x10;
+        bus.set_spd(2, data);
+        bus.set_present(0x62);
+        assert_eq!(probe_kingston_fury(&mut bus), vec![(0x62, true)]);
+    }
+
+    #[test]
+    fn kingston_fury_brackets_each_frame() {
+        let bus = chipset_bus();
+        bus.set_present(0x60);
         let mut ctrl = KingstonFuryController::new(Box::new(bus.clone()), 0x60, true);
         assert_eq!(ctrl.zones()[0].leds_count, 12);
         ctrl.set_zone_leds(0, &[Rgb::new(5, 6, 7)]).unwrap();
-        let ops = bus.recorded_ops();
-        assert!(ops.contains(&SmbusOp::WriteByte {
-            addr: 0x60,
-            reg: FURY_REG_APPLY,
-            val: FURY_BEGIN_TRANSFER
-        }));
-        assert!(ops.contains(&SmbusOp::WriteByte {
-            addr: 0x60,
-            reg: FURY_REG_BASE_RED,
-            val: 5
-        }));
-        assert!(ops.contains(&SmbusOp::WriteByte {
-            addr: 0x60,
-            reg: FURY_REG_APPLY,
-            val: FURY_END_TRANSFER
-        }));
+        let color = [
+            wb(0x60, 0x50, 5),
+            wb(0x60, 0x51, 6),
+            wb(0x60, 0x52, 7),
+            wb(0x60, 0x08, 0x44),
+        ];
+        let mut want = vec![
+            wb(0x60, 0x08, 0x53),
+            wb(0x60, 0x09, 0x10),
+            wb(0x60, 0x20, 100),
+        ];
+        want.extend(color.clone());
+        assert_eq!(bus.recorded_writes(), want);
+        bus.clear_ops();
+        ctrl.set_zone_leds(0, &[Rgb::new(5, 6, 7)]).unwrap();
+        let mut want = vec![wb(0x60, 0x08, 0x53)];
+        want.extend(color);
+        assert_eq!(bus.recorded_writes(), want);
     }
 }

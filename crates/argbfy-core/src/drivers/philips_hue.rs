@@ -39,10 +39,8 @@ impl PhilipsHueDriver {
                 vendor: "Philips Hue".into(),
                 description: format!("Philips Hue light {} at {}", ep.light_id, ep.host),
                 serial: format!("hue-{}-{}", ep.host, ep.light_id),
-                location: format!(
-                    "http://{}/api/{}/lights/{}",
-                    ep.host, ep.api_key, ep.light_id
-                ),
+                // Do not add the API key: the CLI, the GUI, and the SDK server show this.
+                location: format!("{}/lights/{}", base_url(&ep.host), ep.light_id),
                 vendor_id: 0,
                 product_id: 0,
                 device_type: DeviceType::Network,
@@ -58,6 +56,15 @@ impl PhilipsHueDriver {
             active_mode: 0,
             leds: vec![Rgb::BLACK],
         })
+    }
+}
+
+fn base_url(host: &str) -> String {
+    let host = host.trim_end_matches('/');
+    if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_string()
+    } else {
+        format!("http://{host}")
     }
 }
 
@@ -102,12 +109,12 @@ pub struct PhilipsHueController {
 
 impl PhilipsHueController {
     fn send_color(&self, c: Rgb) -> Result<()> {
-        let base = if self.host.starts_with("http://") || self.host.starts_with("https://") {
-            self.host.clone()
-        } else {
-            format!("http://{}", self.host)
-        };
-        let url = format!("{base}/api/{}/lights/{}/state", self.api_key, self.light_id);
+        let url = format!(
+            "{}/api/{}/lights/{}/state",
+            base_url(&self.host),
+            self.api_key,
+            self.light_id
+        );
         let body = if c.r == 0 && c.g == 0 && c.b == 0 {
             r#"{"on":false}"#.to_string()
         } else {
@@ -209,5 +216,30 @@ mod tests {
             .unwrap()
             .to_string()
             .contains(r#""bri":254"#));
+    }
+
+    #[test]
+    fn hue_secret_is_not_in_snapshot_or_error_text() {
+        // Port 1 on the loopback address refuses the connection.
+        let ep = HueEndpoint {
+            host: "127.0.0.1:1".into(),
+            api_key: "SECRETKEY".into(),
+            light_id: "3".into(),
+            name: String::new(),
+        };
+        let http = Arc::new(crate::transport::UreqHttpTransport::new());
+        let mut ctrl = PhilipsHueDriver::connect(&ep, http);
+        assert_eq!(ctrl.info().location, "http://127.0.0.1:1/lights/3");
+        assert_eq!(ctrl.info().config_key(), "0000:0000:hue-127.0.0.1:1-3");
+        let json = serde_json::to_string(&ctrl.snapshot(0)).unwrap();
+        assert!(!json.contains("SECRETKEY"), "{json}");
+        let sdk = crate::openrgb_sdk::encode_controller_data(ctrl.as_ref());
+        assert!(!String::from_utf8_lossy(&sdk).contains("SECRETKEY"));
+        let err = ctrl
+            .set_zone_leds(0, &[Rgb::new(1, 2, 3)])
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRETKEY"), "{err}");
+        assert!(err.contains("PUT http://127.0.0.1:1:"), "{err}");
     }
 }

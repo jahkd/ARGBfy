@@ -17,7 +17,9 @@ pub mod ene_smbus;
 pub mod gigabyte;
 pub mod govee;
 pub mod gpu_i2c;
+pub mod gpu_ids;
 pub mod ha_mqtt;
+mod hid_common;
 pub mod hid_lamparray;
 pub mod hyperx;
 pub mod kasa;
@@ -30,6 +32,7 @@ pub mod nollie;
 pub mod nzxt;
 pub mod nzxt_kraken2;
 pub mod nzxt_smart_device_v1;
+pub(crate) mod peripheral;
 pub mod philips_hue;
 pub mod qmk_openrgb;
 pub mod razer;
@@ -48,12 +51,12 @@ use crate::controller::{Result, RgbController};
 use crate::openrgb_sdk::OpenRgbBridgeDriver;
 use crate::transport::{
     default_smbus_transport, HidDeviceInfo, HidTransport, HttpTransport, LinuxSysfsTransport,
-    OsSerialTransport, SerialTransport, SmbusTransport, StdTcpTransport, StdUdpTransport,
-    SysfsTransport, TcpTransport, UdpTransport, UreqHttpTransport,
+    OsSerialTransport, SerialTransport, SmbusBus, SmbusTransport, StdTcpTransport, StdUdpTransport,
+    SysfsTransport, TcpTransport, UdpTransport, UreqHttpTransport, SMBUS_ADAPTER_NAMES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 /// Supported USB VID/PID entry advertised by a driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,13 +161,7 @@ impl DriverRegistry {
         list.push(dram_smbus::descriptor_crucial_dram());
         list.push(dram_smbus::descriptor_kingston_fury());
         list.push(asrock::descriptor_asrock_smbus());
-        list.push(gpu_i2c::descriptor_asus_gpu());
-        list.push(gpu_i2c::descriptor_gigabyte_gpu());
-        list.push(gpu_i2c::descriptor_msi_gpu());
-        list.push(gpu_i2c::descriptor_evga_gpu());
-        list.push(gpu_i2c::descriptor_sapphire_gpu());
-        list.push(gpu_i2c::descriptor_palit_gpu());
-        list.push(gpu_i2c::descriptor_zotac_gpu());
+        list.extend(gpu_i2c::descriptors());
         list
     }
 
@@ -265,8 +262,7 @@ impl DriverRegistry {
                     if plugin.matches(dev) {
                         matched_vendor = true;
                         match plugin.open(dev, hid) {
-                            Ok(mut ctrl) => {
-                                apply_saved_zone_sizes(ctrl.as_mut(), config);
+                            Ok(ctrl) => {
                                 opened_paths.insert(dev.path.clone());
                                 found.push(ctrl);
                             }
@@ -285,8 +281,7 @@ impl DriverRegistry {
                     && self.lamparray_plugin.matches(dev)
                 {
                     match self.lamparray_plugin.open(dev, hid) {
-                        Ok(mut ctrl) => {
-                            apply_saved_zone_sizes(ctrl.as_mut(), config);
+                        Ok(ctrl) => {
                             opened_paths.insert(dev.path.clone());
                             found.push(ctrl);
                         }
@@ -305,7 +300,10 @@ impl DriverRegistry {
         for endpoint in &config.wled_endpoints {
             match wled::WledController::connect_with_transport(endpoint, http.clone()) {
                 Ok(ctrl) => found.push(Box::new(ctrl)),
-                Err(e) => eprintln!("[argbfy] WLED endpoint '{endpoint}' unreachable: {e}"),
+                Err(e) => eprintln!(
+                    "[argbfy] WLED endpoint '{}' unreachable: {e}",
+                    wled::public_url(endpoint)
+                ),
             }
         }
         for ep in &config.e131_endpoints {
@@ -394,84 +392,19 @@ impl DriverRegistry {
 
         // SMBus / I2C controllers (strictly opt-in via config.smbus_enabled)
         if config.smbus_enabled {
-            if let Ok(buses) = smbus.enumerate_buses() {
-                for bus_info in buses {
-                    let Ok(mut probe_bus) = smbus.open_bus(bus_info.bus_id) else {
-                        continue;
-                    };
-                    for (addr, dev_name, is_v2) in
-                        ene_smbus::probe_ene_addresses(probe_bus.as_mut())
-                    {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(ene_smbus::EneSmbusController::new(
-                                bus, addr, dev_name, is_v2,
-                            )));
-                        }
-                    }
-                    for addr in dram_smbus::probe_corsair_dram(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(dram_smbus::CorsairDramController::new(bus, addr)));
-                        }
-                    }
-                    for addr in dram_smbus::probe_crucial_dram(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(dram_smbus::CrucialDramController::new(bus, addr)));
-                        }
-                    }
-                    for (addr, is_ddr5) in dram_smbus::probe_kingston_fury(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(dram_smbus::KingstonFuryController::new(
-                                bus, addr, is_ddr5,
-                            )));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_asus_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::AsusGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_gigabyte_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::GigabyteGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_msi_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::MsiGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                    if let Some((maj, min)) = asrock::probe_asrock_smbus(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(asrock::AsrockSmbusController::new(bus, maj, min)));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_evga_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::EvgaGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_sapphire_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::SapphireGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_palit_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::PalitGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                    if let Some(addr) = gpu_i2c::probe_zotac_gpu(probe_bus.as_mut()) {
-                        if let Ok(bus) = smbus.open_bus(bus_info.bus_id) {
-                            found.push(Box::new(gpu_i2c::ZotacGpuI2cController::new(bus, addr)));
-                        }
-                    }
-                }
-            }
+            found.append(&mut detect_smbus(smbus));
         }
 
+        // A saved size has priority over the size that a driver selects.
+        for ctrl in &mut found {
+            apply_saved_zone_sizes(ctrl.as_mut(), config);
+        }
         found
     }
 
+    /// Udev rules for all controllers that a driver lists, and for multicolor LEDs.
+    ///
+    /// The packages install this text, so it does not depend on this computer.
     pub fn generate_udev_rules(&self) -> String {
         let mut out = String::from(
             "# ARGBfy udev rules - install to /etc/udev/rules.d/60-argbfy.rules\n\
@@ -483,22 +416,126 @@ impl DriverRegistry {
             }
             out.push_str(&format!("# {} ({})\n", desc.vendor, desc.protocol));
             for dev in &desc.devices {
-                out.push_str(&format!(
-                    "# {}\nSUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-                    dev.model, dev.vendor_id, dev.product_id
-                ));
+                out.push_str(&hidraw_rule(dev.model, dev.vendor_id, dev.product_id));
             }
             out.push('\n');
         }
-        out.push_str(
-            "# Optional Linux SMBus/I2C access for DRAM and GPU controllers (requires smbus_enabled = true)\n\
-             SUBSYSTEM==\"i2c-dev\", GROUP=\"i2c\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-        );
+        out.push_str(SYSFS_LED_RULE);
         out
+    }
+
+    /// Udev rule for the SMBus and I2C adapters that can have an RGB controller.
+    ///
+    /// The user must request this rule, because these buses also connect to memory modules
+    /// and voltage controllers.
+    pub fn generate_smbus_udev_rule(&self) -> String {
+        format!(
+            "\n# SMBus and I2C adapters for DRAM, mainboard, and GPU controllers (smbus_enabled = true)\n\
+             # This rule lets each program of the active user write to these buses.\n\
+             # Load the kernel module first: sudo modprobe i2c-dev\n\
+             SUBSYSTEM==\"i2c-dev\", ATTR{{name}}==\"{}*\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+            SMBUS_ADAPTER_NAMES.join("*|")
+        )
+    }
+
+    /// Udev rules for connected HID devices that a driver accepts by usage page only.
+    ///
+    /// These are LampArray devices and QMK keyboards that are not in the device list. This
+    /// function does not open the devices.
+    pub fn generate_connected_udev_rules(&self, hid: &dyn HidTransport) -> String {
+        let mut seen = self.dedicated_vid_pids();
+        let mut rules = String::new();
+        for dev in self.hid_candidates(hid) {
+            if seen.insert((dev.vendor_id, dev.product_id)) {
+                // The name comes from the device. Keep plain characters only.
+                let name: String = format!("{} {}", dev.manufacturer, dev.product)
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || " .-_()".contains(*c))
+                    .take(64)
+                    .collect();
+                rules.push_str(&hidraw_rule(name.trim(), dev.vendor_id, dev.product_id));
+            }
+        }
+        if rules.is_empty() {
+            return "\n# No connected device needs an additional rule.\n".to_string();
+        }
+        format!("\n# Connected devices that are not in the device list\n{rules}")
     }
 }
 
-fn apply_saved_zone_sizes(ctrl: &mut dyn RgbController, config: &AppConfig) {
+fn hidraw_rule(model: &str, vendor_id: u16, product_id: u16) -> String {
+    format!(
+        "# {model}\nSUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{vendor_id:04x}\", ATTRS{{idProduct}}==\"{product_id:04x}\", MODE=\"0660\", TAG+=\"uaccess\"\n"
+    )
+}
+
+/// The `uaccess` tag has no effect on sysfs files. Thus this rule uses a group.
+const SYSFS_LED_RULE: &str = "\
+# Linux multicolor LEDs in /sys/class/leds. Members of the group 'video' can write to them.\n\
+# Add your user: sudo usermod -aG video $USER\n\
+SUBSYSTEM==\"leds\", ACTION!=\"remove\", ATTR{multi_index}==\"?*\", \
+RUN+=\"/bin/chgrp video %S%p/brightness %S%p/multi_intensity\", \
+RUN+=\"/bin/chmod g+w %S%p/brightness %S%p/multi_intensity\"\n";
+
+/// Finds the controllers on all SMBus and I2C adapters.
+fn detect_smbus(smbus: &dyn SmbusTransport) -> Vec<Box<dyn RgbController>> {
+    // The daemon scans many times. Show each of these messages one time only.
+    static NO_SMBUS: Once = Once::new();
+    static NO_ACCESS: Once = Once::new();
+
+    let mut found: Vec<Box<dyn RgbController>> = Vec::new();
+    let buses = match smbus.enumerate_buses() {
+        Ok(buses) => buses,
+        Err(e) => {
+            NO_SMBUS.call_once(|| eprintln!("[argbfy] smbus_enabled has no effect: {e}"));
+            return found;
+        }
+    };
+    for info in buses {
+        let id = info.bus_id;
+        let mut probe = match smbus.open_bus(id) {
+            Ok(bus) => bus,
+            Err(e) => {
+                NO_ACCESS.call_once(|| {
+                    eprintln!(
+                        "[argbfy] {e}. For access to SMBus, install the rules from 'argbfy udev --smbus'."
+                    );
+                });
+                continue;
+            }
+        };
+        let probe = probe.as_mut();
+        let mut add = |make: &dyn Fn(Box<dyn SmbusBus>) -> Box<dyn RgbController>| {
+            if let Ok(bus) = smbus.open_bus(id) {
+                found.push(make(bus));
+            }
+        };
+        if ene_smbus::is_chipset_smbus(&info) {
+            for dev in ene_smbus::probe_ene(probe) {
+                add(&|bus| Box::new(ene_smbus::EneSmbusController::new(bus, dev.clone())));
+            }
+            for addr in dram_smbus::probe_corsair_dram(probe) {
+                add(&|bus| Box::new(dram_smbus::CorsairDramController::new(bus, addr)));
+            }
+            for addr in dram_smbus::probe_crucial_dram(probe) {
+                add(&|bus| Box::new(dram_smbus::CrucialDramController::new(bus, addr)));
+            }
+            for (addr, ddr5) in dram_smbus::probe_kingston_fury(probe) {
+                add(&|bus| Box::new(dram_smbus::KingstonFuryController::new(bus, addr, ddr5)));
+            }
+            if let Some((major, minor)) = asrock::probe_asrock_smbus(probe) {
+                add(&|bus| Box::new(asrock::AsrockSmbusController::new(bus, major, minor)));
+            }
+        } else if let Some(dev) = ene_smbus::probe_ene_gpu(probe) {
+            add(&|bus| Box::new(ene_smbus::EneSmbusController::new(bus, dev.clone())));
+        } else if let Some(gpu) = gpu_i2c::probe_gpu(probe) {
+            add(&|bus| Box::new(gpu_i2c::GpuI2cController::new(bus, gpu.clone())));
+        }
+    }
+    found
+}
+
+pub(crate) fn apply_saved_zone_sizes(ctrl: &mut dyn RgbController, config: &AppConfig) {
     let key = ctrl.info().config_key();
     if let Some(sizes) = config.zone_sizes.get(&key) {
         for (zi, &size) in sizes.iter().enumerate() {
@@ -520,6 +557,9 @@ mod tests {
     #[test]
     fn same_hidraw_path_listed_per_usage_is_opened_once() {
         let mut hid = MockHidTransport::new();
+        let handle = MockHidHandle::new();
+        // Firmware reply
+        handle.push_read_response(vec![0u8; 16]);
         for usage in [(0xFF00u16, 0x0001u16), (0x0001, 0x0006)] {
             hid.add_device(
                 HidDeviceInfo {
@@ -533,7 +573,7 @@ mod tests {
                     usage_page: usage.0,
                     usage: usage.1,
                 },
-                MockHidHandle::new(),
+                handle.clone(),
             );
         }
         let cfg = AppConfig {
@@ -564,7 +604,8 @@ mod tests {
         assert!(rules.contains(r#"idVendor}=="1532", ATTRS{idProduct}=="0f1f""#));
         assert!(rules.contains(r#"idVendor}=="3061", ATTRS{idProduct}=="4714""#));
         assert!(rules.contains(r#"idVendor}=="2486", ATTRS{idProduct}=="3204""#));
-        assert!(rules.contains(r#"SUBSYSTEM=="i2c-dev""#));
+        assert!(!rules.contains("i2c"), "SMBus access is an explicit option");
+        assert!(rules.contains(r#"SUBSYSTEM=="leds", ACTION!="remove", ATTR{multi_index}=="?*""#));
         let mut rule_lines = 0usize;
         for (idx, line) in rules.lines().enumerate() {
             let trimmed = line.trim();
@@ -579,8 +620,8 @@ mod tests {
             rule_lines += 1;
         }
         assert!(
-            rule_lines >= 1200,
-            "expected at least 1200 udev rule lines, got {rule_lines}"
+            rule_lines >= 1100,
+            "expected at least 1100 udev rule lines, got {rule_lines}"
         );
 
         let mut transport = MockHidTransport::new();
@@ -626,26 +667,145 @@ mod tests {
             },
             MockHidHandle::new(),
         );
-        transport.add_device(
-            HidDeviceInfo {
-                path: "/dev/hidraw9".into(),
-                vendor_id: 0x1532,
-                product_id: 0x0F1F,
-                serial_number: "RZ0001".into(),
-                manufacturer: "Razer".into(),
-                product: "Razer Chroma Addressable RGB Controller".into(),
-                interface_number: 0,
-                usage_page: 0,
-                usage: 0,
-            },
-            MockHidHandle::new(),
-        );
+        // The Razer driver writes only after a valid firmware reply.
+        let razer_handle = MockHidHandle::new();
+        let mut razer_fw = vec![0u8; 91];
+        razer_fw[1] = 0x02;
+        razer_fw[2] = 0x3F;
+        razer_fw[8] = 0x81;
+        razer_handle.push_feature_response(razer_fw);
+        // Interface 0 receives the reports, and interface 1 the color frames.
+        for (interface_number, handle) in [(0, razer_handle), (1, MockHidHandle::new())] {
+            transport.add_device(
+                HidDeviceInfo {
+                    path: format!("/dev/hidraw{}", 9 + interface_number),
+                    vendor_id: 0x1532,
+                    product_id: 0x0F1F,
+                    serial_number: "RZ0001".into(),
+                    manufacturer: "Razer".into(),
+                    product: "Razer Chroma Addressable RGB Controller".into(),
+                    interface_number,
+                    usage_page: 0,
+                    usage: 0,
+                },
+                handle,
+            );
+        }
 
         let found = registry.detect_all(&transport, &AppConfig::default());
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].info().driver, "asus-aura-usb");
         assert_eq!(found[0].info().firmware, "AULA3-AR32-0309");
         assert_eq!(found[1].info().driver, "razer-chroma");
+    }
+
+    #[test]
+    fn smbus_udev_rule_names_only_adapters_with_rgb_controllers() {
+        let rule = DriverRegistry::new().generate_smbus_udev_rule();
+        let lines: Vec<&str> = rule
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(
+            lines,
+            [concat!(
+                r#"SUBSYSTEM=="i2c-dev", ATTR{name}=="SMBus PIIX4*|SMBus I801*|"#,
+                r#"NVIDIA i2c adapter*|AMDGPU DM i2c OEM bus*|AMDGPU i2c bit bus OEM 0x97*", "#,
+                r#"MODE="0660", TAG+="uaccess""#
+            )]
+        );
+    }
+
+    #[test]
+    fn connected_udev_rules_add_unlisted_devices_once() {
+        let mut hid = MockHidTransport::new();
+        let mut add = |path: &str, vid, pid, page, usage, product: &str| {
+            hid.add_device(
+                HidDeviceInfo {
+                    path: path.into(),
+                    vendor_id: vid,
+                    product_id: pid,
+                    serial_number: String::new(),
+                    manufacturer: "Maker\nRUN+=\"x\"".into(),
+                    product: product.into(),
+                    interface_number: 1,
+                    usage_page: page,
+                    usage,
+                },
+                MockHidHandle::new(),
+            );
+        };
+        add("/dev/hidraw1", 0xFEED, 0x1234, 0xFF60, 0x61, "QMK");
+        add("/dev/hidraw2", 0xFEED, 0x1234, 0xFF60, 0x61, "QMK");
+        add("/dev/hidraw3", 0x045E, 0x0999, 0x0059, 0x01, "Lamp");
+        add("/dev/hidraw4", 0x1532, 0x0F1F, 0x0000, 0x00, "Listed");
+        add("/dev/hidraw5", 0x046D, 0xC52B, 0x0001, 0x06, "Other");
+        let rules = DriverRegistry::new().generate_connected_udev_rules(&hid);
+        let lines: Vec<&str> = rules.lines().filter(|l| l.starts_with("SUB")).collect();
+        assert_eq!(lines.len(), 2, "{rules}");
+        assert!(lines[0].contains(r#"ATTRS{idVendor}=="feed", ATTRS{idProduct}=="1234""#));
+        assert!(lines[1].contains(r#"ATTRS{idVendor}=="045e", ATTRS{idProduct}=="0999""#));
+        // The device name cannot add a line or a quote to the rules.
+        assert!(rules.contains("# MakerRUNx QMK\n"), "{rules}");
+    }
+
+    #[test]
+    fn saved_zone_sizes_apply_to_network_and_serial_controllers() {
+        let artnet = |universe| crate::config::ArtNetEndpoint {
+            host: "192.0.2.1".into(),
+            port: 6454,
+            universe,
+            led_count: 60,
+            name: format!("U{universe}"),
+        };
+        let mut cfg = AppConfig {
+            sysfs_leds_enabled: false,
+            artnet_endpoints: vec![artnet(0), artnet(1)],
+            ..AppConfig::default()
+        };
+        cfg.serial_strips.push(crate::config::SerialStripConfig {
+            port: "/dev/ttyUSB0".into(),
+            protocol: crate::config::SerialStripProtocol::Adalight,
+            baud_rate: 115_200,
+            led_count: 30,
+            name: "Ada".into(),
+        });
+        let mut serial = MockSerialTransport::new();
+        serial.add_port("/dev/ttyUSB0", MockSerialHandle::new());
+        let detect = |cfg: &AppConfig| {
+            DriverRegistry::new().detect_with_transports(
+                &MockHidTransport::new(),
+                Arc::new(MockHttpTransport::new()),
+                Arc::new(MockUdpTransport::new()),
+                &serial,
+                &MockSmbusTransport::new(),
+                cfg,
+            )
+        };
+        let keys: Vec<String> = detect(&cfg).iter().map(|c| c.info().config_key()).collect();
+        assert_eq!(keys.len(), 3);
+        assert_ne!(keys[0], keys[1], "each universe has its own key");
+        for (key, size) in keys.into_iter().zip([10usize, 20, 44]) {
+            cfg.zone_sizes.insert(key, vec![size]);
+        }
+        let sizes: Vec<usize> = detect(&cfg).iter().map(|c| c.total_leds()).collect();
+        assert_eq!(sizes, [10, 20, 44]);
+    }
+
+    #[test]
+    fn smbus_on_an_unsupported_platform_finds_nothing() {
+        struct NoSmbus;
+        impl SmbusTransport for NoSmbus {
+            fn enumerate_buses(&self) -> Result<Vec<SmbusBusInfo>> {
+                Err(crate::controller::ControllerError::Smbus(
+                    crate::transport::SMBUS_LINUX_ONLY.into(),
+                ))
+            }
+            fn open_bus(&self, _: u32) -> Result<Box<dyn SmbusBus>> {
+                unreachable!()
+            }
+        }
+        assert!(detect_smbus(&NoSmbus).is_empty());
     }
 
     #[test]
@@ -667,10 +827,8 @@ mod tests {
                 total += 1;
             }
         }
-        assert!(
-            total >= 250,
-            "expected >= 250 verified USB IDs, got {total}"
-        );
+        // README.md states this number. Change both together.
+        assert_eq!(total, 1123, "number of USB IDs");
     }
 
     #[test]
@@ -715,7 +873,12 @@ mod tests {
             pci_subvendor: 0,
             pci_subdevice: 0,
         });
+        for i in 0..16 {
+            bus.set_byte(0x70, 0xA0 + i, i);
+        }
         bus.set_paged_bytes(0x70, 0x1000, b"AUDA0-E6K5-0101\0");
+        bus.set_paged_bytes(0x70, 0x1030, &[0; 6]);
+        bus.set_paged_bytes(0x70, 0x1C02, &[8]);
         smbus.add_bus(bus);
 
         let mut cfg = AppConfig::default();
@@ -775,8 +938,8 @@ mod tests {
             }
         }
         assert!(
-            total_ids >= 1000,
-            "expected >= 1000 verified USB VID:PIDs, got {total_ids}"
+            total_ids >= 1100,
+            "expected >= 1100 verified USB VID:PIDs, got {total_ids}"
         );
         assert!(
             registry.descriptors().len() >= 45,

@@ -1,150 +1,87 @@
-//! NZXT Hue 2, Smart Device V2, and RGB & Fan Controller USB HID driver.
+//! NZXT Hue 2, Smart Device V2, RGB & Fan Controller, and Kraken X3 / 2024 Elite
+//! USB HID driver.
+//!
+//! Reference: OpenRGB `Controllers/NZXTHue2Controller/`
+//! (https://gitlab.com/CalcProgrammer1/OpenRGB).
+//!
+//! The Kraken 2024 Plus (1E71:3014) uses 512-byte reports with other commands.
+//! This driver does not claim it.
 
 use crate::color::Rgb;
-use crate::controller::{
-    ControllerError, DeviceInfo, DeviceType, Mode, Result, RgbController, Zone, ZoneType,
+use crate::controller::{DeviceInfo, DeviceType, Mode, Result, RgbController, Zone};
+use crate::drivers::hid_common::{
+    check_zone, device_info, drain_input, fill, find_supported, mode_at, not_identified, resize,
+    usb, zone, DEFAULT_EFFECT_COLOR,
 };
 use crate::drivers::{DriverDescriptor, HidDriverPlugin, SupportedDevice};
 use crate::transport::{HidDeviceHandle, HidDeviceInfo, HidTransport};
 
 pub const NZXT_VID: u16 = 0x1E71;
 const PACKET_LEN: usize = 64;
-const LEDS_PER_CHUNK: usize = 20;
+const LEDS_PER_GROUP: usize = 20;
+const MAX_LEDS: usize = 40;
+const REPLY_TIMEOUT_MS: i32 = 1000;
+const REPLY_ATTEMPTS: usize = 10;
+
+const fn nzxt(model: &'static str, product_id: u16) -> SupportedDevice {
+    usb("NZXT", model, NZXT_VID, product_id)
+}
 
 const SUPPORTED: &[SupportedDevice] = &[
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Hue 2",
-        vendor_id: NZXT_VID,
-        product_id: 0x2001,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Hue 2 Ambient",
-        vendor_id: NZXT_VID,
-        product_id: 0x2002,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Hue 2 Motherboard (0x2005)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2005,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Smart Device V2 (0x2006)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2006,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Kraken X3 Series",
-        vendor_id: NZXT_VID,
-        product_id: 0x2007,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x2009)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2009,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Hue 2 Motherboard",
-        vendor_id: NZXT_VID,
-        product_id: 0x200B,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Smart Device V2 (0x200D)",
-        vendor_id: NZXT_VID,
-        product_id: 0x200D,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x200E)",
-        vendor_id: NZXT_VID,
-        product_id: 0x200E,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Smart Device V2 (0x200F)",
-        vendor_id: NZXT_VID,
-        product_id: 0x200F,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x2010)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2010,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x2011)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2011,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB Controller (0x2012)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2012,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Kraken X3 Series RGB",
-        vendor_id: NZXT_VID,
-        product_id: 0x2014,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x2019)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2019,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "B650E Motherboard",
-        vendor_id: NZXT_VID,
-        product_id: 0x201B,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x201F)",
-        vendor_id: NZXT_VID,
-        product_id: 0x201F,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller (0x2020)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2020,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB Controller (0x2021)",
-        vendor_id: NZXT_VID,
-        product_id: 0x2021,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "RGB & Fan Controller 2024",
-        vendor_id: NZXT_VID,
-        product_id: 0x2022,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Kraken 2024 Elite RGB",
-        vendor_id: NZXT_VID,
-        product_id: 0x3012,
-    },
-    SupportedDevice {
-        vendor: "NZXT",
-        model: "Kraken 2024 Plus",
-        vendor_id: NZXT_VID,
-        product_id: 0x3014,
-    },
+    nzxt("Hue 2", 0x2001),
+    nzxt("Hue 2 Ambient", 0x2002),
+    nzxt("Hue 2 Motherboard (0x2005)", 0x2005),
+    nzxt("Smart Device V2 (0x2006)", 0x2006),
+    nzxt("Kraken X3 Series", 0x2007),
+    nzxt("RGB & Fan Controller (0x2009)", 0x2009),
+    nzxt("Hue 2 Motherboard", 0x200B),
+    nzxt("Smart Device V2 (0x200D)", 0x200D),
+    nzxt("RGB & Fan Controller (0x200E)", 0x200E),
+    nzxt("Smart Device V2 (0x200F)", 0x200F),
+    nzxt("RGB & Fan Controller (0x2010)", 0x2010),
+    nzxt("RGB & Fan Controller (0x2011)", 0x2011),
+    nzxt("RGB Controller (0x2012)", 0x2012),
+    nzxt("Kraken X3 Series RGB", 0x2014),
+    nzxt("RGB & Fan Controller (0x2019)", 0x2019),
+    nzxt("B650E Motherboard", 0x201B),
+    nzxt("RGB & Fan Controller (0x201F)", 0x201F),
+    nzxt("RGB & Fan Controller (0x2020)", 0x2020),
+    nzxt("RGB Controller (0x2021)", 0x2021),
+    nzxt("RGB & Fan Controller 2024", 0x2022),
+    nzxt("Kraken 2024 Elite RGB", 0x3012),
 ];
+
+/// Number of lighting channels for each product.
+fn channel_count(product_id: u16) -> usize {
+    match product_id {
+        0x2001 => 4,
+        0x2007 | 0x2012 | 0x2014 | 0x2021 => 3,
+        0x2011 | 0x2019 | 0x201B | 0x201F | 0x2020 | 0x2022 => 6,
+        _ => 2,
+    }
+}
+
+/// The Kraken coolers use the effect packet `2A 04`. The others use `28 03`.
+fn uses_2a_effects(product_id: u16) -> bool {
+    matches!(product_id, 0x2007 | 0x2014 | 0x3012)
+}
+
+/// Number of LEDs of a connected accessory.
+fn accessory_leds(id: u8) -> usize {
+    match id {
+        0x11 => 1,
+        0x06 => 6,
+        0x02 | 0x05 | 0x0B | 0x0C | 0x10 | 0x17 | 0x18 | 0x19 => 8,
+        0x01 | 0x04 | 0x0A => 10,
+        0x08 => 14,
+        0x09 => 15,
+        0x1C => 16,
+        0x13 | 0x14 => 18,
+        0x15 | 0x16 => 20,
+        0x1D | 0x1E | 0x1F | 0x2A => 24,
+        _ => 0,
+    }
+}
 
 pub struct NzxtDriver;
 
@@ -153,13 +90,13 @@ impl HidDriverPlugin for NzxtDriver {
         DriverDescriptor {
             id: "nzxt-hue2",
             vendor: "NZXT",
-            protocol: "NZXT Hue 2 64-byte GRB HID reports (0x22/0x28)",
+            protocol: "NZXT Hue 2 64-byte GRB HID reports (0x22/0x28/0x2A)",
             devices: SUPPORTED.to_vec(),
         }
     }
 
     fn matches(&self, dev: &HidDeviceInfo) -> bool {
-        dev.vendor_id == NZXT_VID && SUPPORTED.iter().any(|d| d.product_id == dev.product_id)
+        find_supported(SUPPORTED, dev).is_some()
     }
 
     fn open(
@@ -168,7 +105,7 @@ impl HidDriverPlugin for NzxtDriver {
         transport: &dyn HidTransport,
     ) -> Result<Box<dyn RgbController>> {
         let handle = transport.open_path(&dev.path)?;
-        Ok(Box::new(NzxtController::new(dev, handle)))
+        Ok(Box::new(NzxtController::new(dev, handle)?))
     }
 }
 
@@ -180,50 +117,113 @@ pub struct NzxtController {
     active_mode: usize,
 }
 
+/// Sends a request. Then reads reports until one starts with `reply_id`.
+fn query(
+    handle: &mut dyn HidDeviceHandle,
+    request: [u8; 2],
+    reply_id: [u8; 2],
+) -> Result<Option<[u8; PACKET_LEN]>> {
+    drain_input(handle);
+    let mut pkt = [0u8; PACKET_LEN];
+    pkt[..2].copy_from_slice(&request);
+    handle.write(&pkt)?;
+    for _ in 0..REPLY_ATTEMPTS {
+        let mut reply = [0u8; PACKET_LEN];
+        match handle.read_timeout(&mut reply, REPLY_TIMEOUT_MS)? {
+            0 => return Ok(None),
+            PACKET_LEN if reply[..2] == reply_id => return Ok(Some(reply)),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 impl NzxtController {
-    pub fn new(dev: &HidDeviceInfo, handle: Box<dyn HidDeviceHandle>) -> Self {
-        let (model, channels) = match dev.product_id {
-            0x2001 => ("Hue 2", 4),
-            0x2006 | 0x200D => ("Smart Device V2", 2),
-            0x2009 => ("RGB & Fan Controller", 2),
-            0x200B => ("RGB Controller", 3),
-            0x2011 => ("RGB & Fan Controller V2", 6),
-            _ => ("Hue 2 Compatible", 2),
-        };
-        let zones = (1..=channels)
-            .map(|ch| Zone {
-                name: format!("RGB Channel {ch}"),
-                zone_type: ZoneType::Linear,
-                leds_count: 40,
-                leds_min: 0,
-                leds_max: 40,
+    /// Reads the firmware version and the accessory list. Fails when the
+    /// controller does not send a firmware reply.
+    pub fn new(dev: &HidDeviceInfo, mut handle: Box<dyn HidDeviceHandle>) -> Result<Self> {
+        let model = find_supported(SUPPORTED, dev).map_or("Hue 2", |d| d.model);
+        let fw = query(handle.as_mut(), [0x10, 0x01], [0x11, 0x01])?
+            .ok_or_else(|| not_identified(model, "no reply to the firmware request"))?;
+        let accessories =
+            query(handle.as_mut(), [0x20, 0x03], [0x21, 0x03])?.unwrap_or([0u8; PACKET_LEN]);
+
+        let kraken = uses_2a_effects(dev.product_id);
+        let channels = channel_count(dev.product_id);
+        let zones = (0..channels)
+            .map(|ch| {
+                let start = 0x0F + 6 * ch;
+                let count: usize = accessories[start..start + 6]
+                    .iter()
+                    .map(|id| accessory_leds(*id))
+                    .sum();
+                let name = match (channels, kraken, ch) {
+                    (3, true, 0) => "RGB Header".to_string(),
+                    (3, true, 1) => "Ring".to_string(),
+                    (3, true, 2) => "Logo".to_string(),
+                    _ => format!("RGB Channel {}", ch + 1),
+                };
+                zone(name, count.min(MAX_LEDS), 0, MAX_LEDS)
             })
             .collect();
 
-        Self {
+        Ok(Self {
             handle,
-            info: DeviceInfo {
-                driver: "nzxt-hue2".to_string(),
-                vendor: "NZXT".to_string(),
-                name: format!("NZXT {model}"),
-                description: "NZXT Hue 2 / Smart Device USB Controller".to_string(),
-                device_type: DeviceType::FanHub,
-                vendor_id: dev.vendor_id,
-                product_id: dev.product_id,
-                firmware: String::new(),
-                serial: dev.serial_number.clone(),
-                location: dev.path.clone(),
-            },
+            info: device_info(
+                dev,
+                "nzxt-hue2",
+                "NZXT",
+                format!("NZXT {model}"),
+                "NZXT Hue 2 / Smart Device USB Controller",
+                if kraken {
+                    DeviceType::Cooler
+                } else {
+                    DeviceType::FanHub
+                },
+                format!("{}.{}.{}", fw[0x11], fw[0x12], fw[0x13]),
+            ),
             zones,
             modes: vec![
-                Mode::direct(0),
+                Mode::direct(0xFFFF),
                 Mode::hardware_effect("Static", 0x00, true),
                 Mode::hardware_effect("Breathing", 0x07, true),
                 Mode::hardware_effect("Spectrum Wave", 0x02, false),
-                Mode::hardware_effect("Off", 0xFF, false),
+                Mode::hardware_effect("Off", 0x100, false),
             ],
             active_mode: 0,
+        })
+    }
+
+    fn effect_packet(&self, channel: usize, mode: &Mode, color: Rgb) -> [u8; PACKET_LEN] {
+        let mask = 1u8 << channel;
+        let value = mode.value as u8;
+        let has_color = mode.capabilities.mode_specific_color;
+        let grb = [color.g, color.r, color.b];
+        let mut pkt = [0u8; PACKET_LEN];
+        if uses_2a_effects(self.info.product_id) {
+            // Speed bytes and modifier for the normal speed.
+            let (speed, modifier) = match value {
+                0x07 => ([0x14, 0x00], 0x08),
+                0x02 => ([0xFA, 0x00], 0x00),
+                _ => ([0x32, 0x00], 0x00),
+            };
+            pkt[..5].copy_from_slice(&[0x2A, 0x04, mask, mask, value]);
+            pkt[5..7].copy_from_slice(&speed);
+            if has_color {
+                pkt[7..10].copy_from_slice(&grb);
+            }
+            pkt[0x38] = u8::from(has_color);
+            pkt[0x39] = modifier;
+            pkt[0x3A] = 0x08;
+            pkt[0x3B] = 0x03;
+        } else {
+            pkt[..7].copy_from_slice(&[0x28, 0x03, mask, 0x28, value, 0x02, 0x01]);
+            if has_color {
+                pkt[8] = 0x01;
+                pkt[0x0A..0x0D].copy_from_slice(&grb);
+            }
         }
+        pkt
     }
 }
 
@@ -245,21 +245,7 @@ impl RgbController for NzxtController {
     }
 
     fn resize_zone(&mut self, zone_idx: usize, new_size: usize) -> Result<()> {
-        let len = self.zones.len();
-        let zone = self
-            .zones
-            .get_mut(zone_idx)
-            .ok_or(ControllerError::InvalidZone(zone_idx, len))?;
-        if new_size < zone.leds_min || new_size > zone.leds_max {
-            return Err(ControllerError::InvalidZoneSize {
-                zone: zone.name.clone(),
-                size: new_size,
-                min: zone.leds_min,
-                max: zone.leds_max,
-            });
-        }
-        zone.leds_count = new_size;
-        Ok(())
+        resize(&mut self.zones, zone_idx, new_size)
     }
 
     fn set_mode(
@@ -268,57 +254,46 @@ impl RgbController for NzxtController {
         color: Option<Rgb>,
         _brightness_pct: Option<u8>,
     ) -> Result<()> {
-        let mode = self.modes.get(mode_idx).cloned().ok_or_else(|| {
-            ControllerError::UnsupportedMode(mode_idx.to_string(), self.info.name.clone())
-        })?;
-        self.active_mode = mode_idx;
-        let c = if mode.name == "Off" {
-            Rgb::BLACK
+        let mode = mode_at(&self.modes, mode_idx, &self.info.name)?;
+        if mode.name == "Off" {
+            fill(self, Rgb::BLACK)?;
+        } else if mode.capabilities.per_led {
+            if let Some(color) = color {
+                fill(self, color)?;
+            }
         } else {
-            color.unwrap_or(Rgb::new(0, 180, 255))
-        };
-        for ch in 0..self.zones.len() {
-            let mut pkt = [0u8; PACKET_LEN];
-            pkt[0] = 0x28;
-            pkt[1] = 0x03;
-            pkt[2] = 1u8 << (ch as u8);
-            pkt[3] = 0xFF;
-            pkt[4] = mode.value as u8;
-            pkt[5] = 0x02;
-            pkt[12] = c.g;
-            pkt[13] = c.r;
-            pkt[14] = c.b;
-            self.handle.write(&pkt)?;
+            let color = color.unwrap_or(DEFAULT_EFFECT_COLOR);
+            for channel in 0..self.zones.len() {
+                let pkt = self.effect_packet(channel, &mode, color);
+                self.handle.write(&pkt)?;
+            }
         }
+        self.active_mode = mode_idx;
         Ok(())
     }
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
-        if zone_idx >= self.zones.len() {
-            return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
-        }
+        check_zone(&self.zones, zone_idx)?;
         if colors.is_empty() {
             return Ok(());
         }
-        let ch_mask = 1u8 << (zone_idx as u8);
-        for (chunk_idx, chunk) in colors.chunks(LEDS_PER_CHUNK).enumerate() {
+        let mask = 1u8 << zone_idx;
+        let colors = &colors[..colors.len().min(MAX_LEDS)];
+        for (group, chunk) in colors.chunks(LEDS_PER_GROUP).enumerate() {
             let mut pkt = [0u8; PACKET_LEN];
-            pkt[0] = 0x22;
-            pkt[1] = if chunk_idx == 0 { 0x10 } else { 0x11 };
-            pkt[2] = ch_mask;
-            pkt[3] = 0x00;
-            for (i, c) in chunk.iter().enumerate() {
-                let off = 4 + i * 3;
-                pkt[off] = c.g;
-                pkt[off + 1] = c.r;
-                pkt[off + 2] = c.b;
+            pkt[..3].copy_from_slice(&[0x22, 0x10 | group as u8, mask]);
+            for (dst, c) in pkt[4..].as_chunks_mut::<3>().0.iter_mut().zip(chunk) {
+                dst.copy_from_slice(&[c.g, c.r, c.b]);
             }
             self.handle.write(&pkt)?;
         }
         let mut apply = [0u8; PACKET_LEN];
-        apply[0] = 0x22;
-        apply[1] = 0xA0;
-        apply[2] = ch_mask;
+        apply[..3].copy_from_slice(&[0x22, 0xA0, mask]);
+        apply[0x04] = 0x01;
+        apply[0x07] = 0x28;
+        apply[0x0A] = 0x80;
+        apply[0x0C] = 0x32;
+        apply[0x0F] = 0x01;
         self.handle.write(&apply)?;
         self.active_mode = 0;
         Ok(())
@@ -327,32 +302,143 @@ impl RgbController for NzxtController {
 
 #[cfg(test)]
 mod tests {
+    // Golden packets: OpenRGB NZXTHue2Controller.cpp, SendDirect, SendApply,
+    // SendEffect, SendEffect2023, SendFirmwareRequest, and UpdateDeviceList.
     use super::*;
+    use crate::drivers::hid_common::{packet, test_device};
     use crate::transport::MockHidHandle;
 
-    #[test]
-    fn nzxt_encodes_grb_direct_and_apply_packet() {
+    fn open(pid: u16, accessories: &[(usize, &[u8])]) -> (NzxtController, MockHidHandle) {
         let handle = MockHidHandle::new();
-        let dev = HidDeviceInfo {
-            path: "/dev/hidraw3".into(),
-            vendor_id: NZXT_VID,
-            product_id: 0x2009,
-            serial_number: "NZ01".into(),
-            manufacturer: "NZXT".into(),
-            product: "RGB & Fan Controller".into(),
-            interface_number: 0,
-            usage_page: 0,
-            usage: 0,
-        };
-        let mut ctrl = NzxtController::new(&dev, Box::new(handle.clone()));
-        ctrl.set_zone_leds(0, &[Rgb::new(0xAA, 0xBB, 0xCC)])
+        // A status report can arrive before the reply.
+        handle.push_read_response(packet(64, &[(0, &[0x67, 0x02])]));
+        handle.push_read_response(packet(64, &[(0, &[0x11, 0x01]), (0x11, &[1, 5, 0])]));
+        let mut list = packet(64, accessories);
+        list[..2].copy_from_slice(&[0x21, 0x03]);
+        handle.push_read_response(list);
+        let dev = test_device(NZXT_VID, pid, 0, 0, 0);
+        let ctrl = NzxtController::new(&dev, Box::new(handle.clone())).unwrap();
+        assert_eq!(
+            handle.recorded_writes(),
+            [
+                packet(64, &[(0, &[0x10, 0x01])]),
+                packet(64, &[(0, &[0x20, 0x03])])
+            ]
+        );
+        handle.state.lock().unwrap().writes.clear();
+        (ctrl, handle)
+    }
+
+    fn apply(mask: u8) -> Vec<u8> {
+        packet(
+            64,
+            &[
+                (0, &[0x22, 0xA0, mask, 0, 1, 0, 0, 0x28, 0, 0, 0x80]),
+                (0x0C, &[0x32, 0, 0, 0x01]),
+            ],
+        )
+    }
+
+    #[test]
+    fn identify_reads_firmware_and_accessory_sizes() {
+        let (ctrl, _) = open(0x2009, &[(0x0F, &[0x13, 0x13]), (0x15, &[0x04])]);
+        assert_eq!(ctrl.info().firmware, "1.5.0");
+        let counts: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
+        assert_eq!(counts, [36, 10]);
+
+        let dev = test_device(NZXT_VID, 0x2009, 0, 0, 0);
+        let silent = MockHidHandle::new();
+        assert!(NzxtController::new(&dev, Box::new(silent.clone())).is_err());
+        assert_eq!(silent.recorded_writes().len(), 1);
+    }
+
+    #[test]
+    fn direct_sends_grb_groups_and_the_full_apply_packet() {
+        let (mut ctrl, handle) = open(0x2009, &[]);
+        let mut colors = vec![Rgb::new(1, 2, 3); 20];
+        colors.push(Rgb::new(0xAA, 0xBB, 0xCC));
+        ctrl.set_zone_leds(1, &colors).unwrap();
+        assert_eq!(
+            handle.recorded_writes(),
+            [
+                packet(64, &[(0, &[0x22, 0x10, 0x02]), (4, &[2, 1, 3].repeat(20))]),
+                packet(64, &[(0, &[0x22, 0x11, 0x02, 0, 0xBB, 0xAA, 0xCC])]),
+                apply(0x02),
+            ]
+        );
+    }
+
+    #[test]
+    fn hue_2_effect_layout() {
+        let (mut ctrl, handle) = open(0x2009, &[]);
+        let breathing = ctrl.find_mode("Breathing").unwrap();
+        ctrl.set_mode(breathing, Some(Rgb::new(1, 2, 3)), Some(100))
             .unwrap();
+        let wave = ctrl.find_mode("Spectrum Wave").unwrap();
+        ctrl.set_mode(wave, None, None).unwrap();
         let writes = handle.recorded_writes();
-        assert_eq!(writes.len(), 2);
-        assert_eq!(writes[0][0], 0x22);
-        assert_eq!(writes[0][4], 0xBB);
-        assert_eq!(writes[0][5], 0xAA);
-        assert_eq!(writes[0][6], 0xCC);
-        assert_eq!(writes[1][1], 0xA0);
+        assert_eq!(writes.len(), 4);
+        assert_eq!(
+            writes[1],
+            packet(
+                64,
+                &[(0, &[0x28, 0x03, 0x02, 0x28, 0x07, 2, 1, 0, 1, 0, 2, 1, 3])]
+            )
+        );
+        assert_eq!(
+            writes[2],
+            packet(64, &[(0, &[0x28, 0x03, 0x01, 0x28, 0x02, 2, 1, 0, 0])])
+        );
+    }
+
+    #[test]
+    fn kraken_x3_effect_layout() {
+        let (mut ctrl, handle) = open(0x2007, &[(0x15, &[0x10]), (0x1B, &[0x11])]);
+        let zones: Vec<(&str, usize)> = ctrl
+            .zones()
+            .iter()
+            .map(|z| (z.name.as_str(), z.leds_count))
+            .collect();
+        assert_eq!(zones, [("RGB Header", 0), ("Ring", 8), ("Logo", 1)]);
+        let breathing = ctrl.find_mode("Breathing").unwrap();
+        ctrl.set_mode(breathing, Some(Rgb::new(1, 2, 3)), None)
+            .unwrap();
+        assert_eq!(
+            handle.recorded_writes()[2],
+            packet(
+                64,
+                &[
+                    (0, &[0x2A, 0x04, 0x04, 0x04, 0x07, 0x14, 0x00, 2, 1, 3]),
+                    (0x37, &[0, 1, 0x08, 0x08, 0x03]),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn off_writes_black_direct_data() {
+        let (mut ctrl, handle) = open(0x2009, &[(0x0F, &[0x11])]);
+        let off = ctrl.find_mode("Off").unwrap();
+        ctrl.set_mode(off, Some(Rgb::WHITE), None).unwrap();
+        assert_eq!(
+            handle.recorded_writes(),
+            [packet(64, &[(0, &[0x22, 0x10, 0x01])]), apply(0x01)]
+        );
+        assert_eq!(ctrl.active_mode(), off);
+    }
+
+    #[test]
+    fn channel_counts_follow_the_reference_table() {
+        for (pid, want) in [
+            (0x2001, 4),
+            (0x2006, 2),
+            (0x2012, 3),
+            (0x2011, 6),
+            (0x2022, 6),
+            (0x3012, 2),
+        ] {
+            assert_eq!(channel_count(pid), want, "{pid:04X}");
+        }
+        assert!(!NzxtDriver.matches(&test_device(NZXT_VID, 0x3014, 0, 0, 0)));
     }
 }

@@ -104,6 +104,10 @@ impl LifxController {
         payload[7..9].copy_from_slice(&kelvin.to_le_bytes());
         let pkt = build_lifx_packet(LIFX_MSG_SET_COLOR, &payload);
         self.transport.send_to(&self.addr, &pkt)?;
+        // SetColor does not change the power state. Send the power level after the
+        // color, so a bulb that is off comes on with the new color.
+        let pkt = build_lifx_packet(LIFX_MSG_SET_POWER, &[0xFF, 0xFF, 0, 0, 0, 0]);
+        self.transport.send_to(&self.addr, &pkt)?;
         Ok(())
     }
 }
@@ -180,12 +184,41 @@ mod tests {
         let mut ctrl = LifxDriver::connect(&ep, mock.clone());
         ctrl.set_all_leds(&[Rgb::new(0, 0, 255)]).unwrap();
         let sent = mock.state.lock().unwrap().sent.clone();
-        assert_eq!(sent.len(), 1);
+        assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].0, "192.168.1.30:56700");
         assert_eq!(sent[0].1.len(), 49);
         assert_eq!(
             u16::from_le_bytes([sent[0].1[32], sent[0].1[33]]),
             LIFX_MSG_SET_COLOR
         );
+    }
+
+    #[test]
+    fn lifx_turns_on_again_after_black() {
+        let mock = Arc::new(MockUdpTransport::new());
+        let ep = LifxEndpoint {
+            host: "192.168.1.30".into(),
+            port: 56700,
+            name: String::new(),
+        };
+        let mut ctrl = LifxDriver::connect(&ep, mock.clone());
+        ctrl.set_zone_leds(0, &[Rgb::BLACK]).unwrap();
+        ctrl.set_zone_leds(0, &[Rgb::new(0, 0, 255)]).unwrap();
+        let sent = mock.recorded_packets();
+        assert_eq!(sent.len(), 3);
+        let power = |level: [u8; 2]| {
+            let mut p = vec![42, 0, 0x00, 0x34, 0x42, 0x47, 0x52, 0x41];
+            p.resize(32, 0);
+            p.extend_from_slice(&[117, 0, 0, 0, level[0], level[1], 0, 0, 0, 0]);
+            p
+        };
+        assert_eq!(sent[0].1, power([0, 0]));
+        // Hue 240 degrees, full saturation and brightness, 3500 K, no transition.
+        assert_eq!(&sent[1].1[32..36], &[102, 0, 0, 0]);
+        assert_eq!(
+            &sent[1].1[36..],
+            &[0, 0xAA, 0xAA, 0xFF, 0xFF, 0xFF, 0xFF, 0xAC, 0x0D, 0, 0, 0, 0]
+        );
+        assert_eq!(sent[2].1, power([0xFF, 0xFF]));
     }
 }

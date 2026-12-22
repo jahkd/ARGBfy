@@ -5,12 +5,15 @@
 //! in the GUI or runs "argbfy upgrade" on the CLI. ARGBfy never contacts GitHub
 //! automatically on startup.
 
+use crate::config::AppConfig;
+use crate::ipc::daemon_available;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tar::Archive;
@@ -37,6 +40,11 @@ pub enum UpdateError {
         expected: String,
         actual: String,
     },
+    #[error(
+        "The release has no SHA-256 checksum file for {0}. ARGBfy did not download or install it. \
+         See {REPO_URL}/releases."
+    )]
+    MissingChecksum(String),
     #[error("invalid checksum file format")]
     InvalidChecksumFile,
     #[error("unsafe archive entry path '{0}'")]
@@ -319,6 +327,14 @@ pub fn verify_sha256(bytes: &[u8], checksum_doc: &str, asset_name: &str) -> Resu
     Ok(())
 }
 
+/// HTTP agent for the updater. It refuses plain HTTP, also after a redirect.
+fn https_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .https_only(true)
+        .timeout(timeout)
+        .build()
+}
+
 /// Query GitHub Releases for the latest release and compare against CURRENT_VERSION.
 pub fn check_for_updates() -> Result<UpdateCheckOutcome> {
     check_for_updates_from(DEFAULT_RELEASE_API_URL, CURRENT_VERSION)
@@ -326,10 +342,7 @@ pub fn check_for_updates() -> Result<UpdateCheckOutcome> {
 
 pub fn check_for_updates_from(api_url: &str, current_version: &str) -> Result<UpdateCheckOutcome> {
     let current = SemVer::parse(current_version)?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .build();
-    let resp = agent
+    let resp = https_agent(Duration::from_secs(15))
         .get(api_url)
         .set("User-Agent", &format!("ARGBfy/{current_version}"))
         .set("Accept", "application/vnd.github+json")
@@ -381,10 +394,7 @@ pub fn evaluate_release(
 }
 
 fn download_bytes(url: &str) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
-        .build();
-    let resp = agent
+    let resp = https_agent(Duration::from_secs(120))
         .get(url)
         .set("User-Agent", &format!("ARGBfy/{CURRENT_VERSION}"))
         .call()
@@ -415,100 +425,201 @@ fn is_expected_binary(file_name: &str) -> bool {
     )
 }
 
-fn write_binary_atomically(dest_dir: &Path, file_name: &str, data: &[u8]) -> Result<PathBuf> {
-    let tmp_path = dest_dir.join(format!(".{file_name}.new.{}", std::process::id()));
-    let final_path = dest_dir.join(file_name);
-    std::fs::write(&tmp_path, data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    // On Windows, renaming over an existing file may fail if the target exists.
-    #[cfg(windows)]
-    if final_path.exists() {
-        let backup = dest_dir.join(format!(".{file_name}.old.{}", std::process::id()));
-        let _ = std::fs::remove_file(&backup);
-        let _ = std::fs::rename(&final_path, &backup);
-    }
-    std::fs::rename(&tmp_path, &final_path)?;
-    Ok(final_path)
+fn expected_binary_name(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| is_expected_binary(n))
+        .map(str::to_string)
 }
 
-/// Safely extract argbfy and argbfy-gui binaries from a .tar.gz archive into dest_dir,
-/// atomically replacing existing binaries via temp-file + rename.
-pub fn extract_and_install_binaries(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(dest_dir)?;
-    let decoder = GzDecoder::new(tar_gz_bytes);
-    let mut archive = Archive::new(decoder);
-    let mut installed = Vec::new();
+/// The CLI binary. An archive without it is not a valid release.
+fn is_cli_binary(file_name: &str) -> bool {
+    matches!(file_name, "argbfy" | "argbfy.exe")
+}
 
+/// The expected binaries of a release archive. The names are unique.
+type ReleaseBinaries = BTreeMap<String, Vec<u8>>;
+
+fn read_tar_binaries(tar_gz_bytes: &[u8]) -> Result<ReleaseBinaries> {
+    let mut archive = Archive::new(GzDecoder::new(tar_gz_bytes));
+    let mut binaries = ReleaseBinaries::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         ensure_safe_archive_path(&path)?;
-
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let file_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) if is_expected_binary(n) => n.to_string(),
-            _ => continue,
-        };
-
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        installed.push(write_binary_atomically(dest_dir, &file_name, &data)?);
+        if let Some(name) = expected_binary_name(&path) {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            binaries.insert(name, data);
+        }
     }
-
-    if !installed.iter().any(|p| {
-        matches!(
-            p.file_name().and_then(|n| n.to_str()),
-            Some("argbfy" | "argbfy.exe")
-        )
-    }) {
-        return Err(UpdateError::MissingBinaries);
-    }
-    Ok(installed)
+    Ok(binaries)
 }
 
-/// Safely extract argbfy.exe and argbfy-gui.exe binaries from a .zip archive into dest_dir.
-pub fn extract_and_install_zip_binaries(zip_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(dest_dir)?;
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| UpdateError::Zip(e.to_string()))?;
-    let mut installed = Vec::new();
-
+fn read_zip_binaries(zip_bytes: &[u8]) -> Result<ReleaseBinaries> {
+    let zip_error = |e: zip::result::ZipError| UpdateError::Zip(e.to_string());
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(zip_error)?;
+    let mut binaries = ReleaseBinaries::new();
     for idx in 0..archive.len() {
-        let mut entry = archive
-            .by_index(idx)
-            .map_err(|e| UpdateError::Zip(e.to_string()))?;
-        let raw_name = entry.name().to_string();
-        let path = Path::new(&raw_name);
-        ensure_safe_archive_path(path)?;
-
+        let mut entry = archive.by_index(idx).map_err(zip_error)?;
+        let path = PathBuf::from(entry.name().map_err(zip_error)?.into_owned());
+        ensure_safe_archive_path(&path)?;
         if entry.is_dir() {
             continue;
         }
-        let file_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) if is_expected_binary(n) => n.to_string(),
-            _ => continue,
-        };
+        if let Some(name) = expected_binary_name(&path) {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            binaries.insert(name, data);
+        }
+    }
+    Ok(binaries)
+}
 
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        installed.push(write_binary_atomically(dest_dir, &file_name, &data)?);
+/// One binary that the updater replaces.
+struct Replacement {
+    new_path: PathBuf,
+    final_path: PathBuf,
+    backup_path: PathBuf,
+    has_backup: bool,
+    installed: bool,
+}
+
+impl Replacement {
+    fn new(dest_dir: &Path, file_name: &str) -> Self {
+        let pid = std::process::id();
+        Self {
+            new_path: dest_dir.join(format!(".{file_name}.new.{pid}")),
+            final_path: dest_dir.join(file_name),
+            backup_path: dest_dir.join(format!(".{file_name}.old.{pid}")),
+            has_backup: false,
+            installed: false,
+        }
     }
 
-    if !installed.iter().any(|p| {
-        matches!(
-            p.file_name().and_then(|n| n.to_str()),
-            Some("argbfy" | "argbfy.exe")
-        )
-    }) {
+    fn write_new_file(&self, data: &[u8]) -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&self.new_path)?;
+        file.write_all(data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        file.sync_all()
+    }
+
+    fn back_up(&mut self) -> std::io::Result<()> {
+        if std::fs::symlink_metadata(&self.final_path).is_err() {
+            return Ok(());
+        }
+        // Unix: keep the old file in its place, so that the program always exists.
+        #[cfg(unix)]
+        if std::fs::hard_link(&self.final_path, &self.backup_path).is_err() {
+            std::fs::copy(&self.final_path, &self.backup_path)?;
+        }
+        // Windows cannot replace a program that runs, but it can rename it.
+        #[cfg(not(unix))]
+        std::fs::rename(&self.final_path, &self.backup_path)?;
+        self.has_backup = true;
+        Ok(())
+    }
+
+    fn install(&mut self) -> std::io::Result<()> {
+        self.back_up()?;
+        std::fs::rename(&self.new_path, &self.final_path)?;
+        self.installed = true;
+        Ok(())
+    }
+
+    /// Put the old file back and delete the temporary files.
+    fn undo(&self) {
+        if self.installed && (cfg!(not(unix)) || !self.has_backup) {
+            let _ = std::fs::remove_file(&self.final_path);
+        }
+        if self.has_backup {
+            let _ = std::fs::rename(&self.backup_path, &self.final_path);
+        }
+        // A rename between two hard links of one file keeps both names. Delete the backup name.
+        // Keep the backup if the program is absent, because it is then the only copy.
+        if self.final_path.exists() {
+            let _ = std::fs::remove_file(&self.backup_path);
+        }
+        let _ = std::fs::remove_file(&self.new_path);
+    }
+}
+
+/// Delete the temporary files and backups that an earlier upgrade left.
+/// Windows cannot delete the backup of a program that runs, so the next upgrade does it.
+fn remove_old_upgrade_files(dest_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dest_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(is_upgrade_leftover) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// True for `.<binary>.old.<pid>` and `.<binary>.new.<pid>`.
+fn is_upgrade_leftover(file_name: &str) -> bool {
+    let Some((rest, pid)) = file_name
+        .strip_prefix('.')
+        .and_then(|name| name.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let binary = rest
+        .strip_suffix(".old")
+        .or_else(|| rest.strip_suffix(".new"));
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && binary.is_some_and(is_expected_binary)
+}
+
+/// Replace all binaries or none of them.
+///
+/// All new files are on the disk before the first replacement. If one replacement fails,
+/// this function puts the old files back.
+fn install_binaries(binaries: &ReleaseBinaries, dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    if !binaries.keys().any(|name| is_cli_binary(name)) {
         return Err(UpdateError::MissingBinaries);
     }
-    Ok(installed)
+    std::fs::create_dir_all(dest_dir)?;
+    remove_old_upgrade_files(dest_dir);
+
+    let mut replacements: Vec<Replacement> = binaries
+        .keys()
+        .map(|name| Replacement::new(dest_dir, name))
+        .collect();
+    let result = replacements
+        .iter()
+        .zip(binaries.values())
+        .try_for_each(|(replacement, data)| replacement.write_new_file(data))
+        .and_then(|()| replacements.iter_mut().try_for_each(Replacement::install));
+    if let Err(e) = result {
+        replacements.iter().rev().for_each(Replacement::undo);
+        return Err(e.into());
+    }
+    for replacement in &replacements {
+        let _ = std::fs::remove_file(&replacement.backup_path);
+    }
+    Ok(replacements.into_iter().map(|r| r.final_path).collect())
+}
+
+/// Extract the argbfy and argbfy-gui binaries from a .tar.gz archive and install them in
+/// `dest_dir`. The function replaces all binaries or none of them.
+pub fn extract_and_install_binaries(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    install_binaries(&read_tar_binaries(tar_gz_bytes)?, dest_dir)
+}
+
+/// Extract the argbfy.exe and argbfy-gui.exe binaries from a .zip archive and install them in
+/// `dest_dir`. The function replaces all binaries or none of them.
+pub fn extract_and_install_zip_binaries(zip_bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    install_binaries(&read_zip_binaries(zip_bytes)?, dest_dir)
 }
 
 /// Legacy per-user install directory (~/.local/bin on Unix, %LOCALAPPDATA%\ARGBfy\bin on
@@ -560,7 +671,7 @@ pub fn is_package_managed_dir(dir: &Path) -> bool {
 
 /// Strip the " (deleted)" suffix Linux appends to `/proc/self/exe` after the running binary
 /// was replaced on disk.
-fn strip_deleted_suffix(exe: &Path) -> PathBuf {
+pub fn strip_deleted_suffix(exe: &Path) -> PathBuf {
     match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
         Some(stripped) => PathBuf::from(stripped),
         None => exe.to_path_buf(),
@@ -628,8 +739,10 @@ pub fn current_install_dir() -> Result<PathBuf> {
     decide_install_dir(&exe, appimage.as_deref(), writable)
 }
 
-/// Download, verify (if checksum asset present), atomically replace the binaries next to the
-/// running executable, and restart argbfy.service when active on Linux.
+/// Download the release, verify its SHA-256, and replace the binaries next to the running
+/// executable. Restart argbfy.service when it is active on Linux.
+///
+/// A release without a checksum file stops the upgrade before the download.
 pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     let asset = info
         .archive_asset
@@ -638,24 +751,20 @@ pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
             os: std::env::consts::OS.to_string(),
             arch: release_arch_token(std::env::consts::ARCH).to_string(),
         })?;
+    let checksum_asset = info
+        .checksum_asset
+        .as_ref()
+        .ok_or_else(|| UpdateError::MissingChecksum(asset.name.clone()))?;
 
     // Decide the destination before downloading anything so AppImage / package-managed
     // installs fail fast with an actionable message.
     let install_dir = current_install_dir()?;
 
     let archive_bytes = download_bytes(&asset.browser_download_url)?;
-    let mut checksum_verified = false;
-    let mut notes = Vec::new();
-
-    if let Some(ref sha_asset) = info.checksum_asset {
-        let sha_bytes = download_bytes(&sha_asset.browser_download_url)?;
-        let sha_doc = String::from_utf8_lossy(&sha_bytes);
-        verify_sha256(&archive_bytes, &sha_doc, &asset.name)?;
-        checksum_verified = true;
-        notes.push(format!("Verified SHA-256 against {}", sha_asset.name));
-    } else {
-        notes.push("No SHA256SUMS asset attached to release; skipped checksum check".into());
-    }
+    let checksum_bytes = download_bytes(&checksum_asset.browser_download_url)?;
+    let checksum_doc = String::from_utf8_lossy(&checksum_bytes);
+    verify_sha256(&archive_bytes, &checksum_doc, &asset.name)?;
+    let mut notes = vec![format!("Verified SHA-256 against {}", checksum_asset.name)];
 
     let lower = asset.name.to_ascii_lowercase();
     let installed_binaries = if lower.ends_with(".tar.gz") {
@@ -670,16 +779,22 @@ pub fn install_update(info: &ReleaseUpdateInfo) -> Result<UpgradeReport> {
     let service_restarted = restart_user_service();
     if service_restarted {
         notes.push("Restarted systemd user service argbfy.service".into());
+    } else if daemon_available(&AppConfig::default_socket_path()) {
+        notes.push(OLD_DAEMON_NOTE.into());
     }
 
     Ok(UpgradeReport {
         installed_version: info.latest_version.clone(),
         installed_binaries,
-        checksum_verified,
+        checksum_verified: true,
         service_restarted,
         notes,
     })
 }
+
+/// The upgrade does not replace a daemon process that runs without the systemd service.
+const OLD_DAEMON_NOTE: &str =
+    "The daemon still runs the old version. Run 'argbfy stop', then start the daemon again.";
 
 #[cfg(unix)]
 fn restart_user_service() -> bool {
@@ -709,7 +824,6 @@ mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
-    use std::io::Write;
 
     #[test]
     fn semver_parsing_and_ordering() {
@@ -967,5 +1081,117 @@ mod tests {
         assert!(dir_zip.join("argbfy.exe").is_file());
         assert!(dir_zip.join("argbfy-gui.exe").is_file());
         let _ = std::fs::remove_dir_all(&dir_zip);
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("argbfy-updater-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn release(names: &[&str]) -> ReleaseBinaries {
+        names
+            .iter()
+            .map(|n| (n.to_string(), format!("new {n}").into_bytes()))
+            .collect()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn install_replaces_all_binaries_and_leaves_no_temporary_files() {
+        let dir = test_dir("replace");
+        std::fs::write(dir.join("argbfy"), "old").unwrap();
+        std::fs::write(dir.join(".argbfy.old.123"), "leftover").unwrap();
+        std::fs::write(dir.join(".argbfy-gui.exe.new.4"), "leftover").unwrap();
+        std::fs::write(dir.join(".argbfy.old.notes"), "not a leftover").unwrap();
+        install_binaries(&release(&["argbfy", "argbfy-gui"]), &dir).unwrap();
+        assert_eq!(
+            file_names(&dir),
+            [".argbfy.old.notes", "argbfy", "argbfy-gui"]
+        );
+        assert_eq!(std::fs::read(dir.join("argbfy")).unwrap(), b"new argbfy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A folder with the name of the second binary makes its replacement fail.
+    // On Windows, a rename moves the folder away, so this failure exists on Unix only.
+    #[cfg(unix)]
+    #[test]
+    fn install_restores_the_old_binaries_when_one_replacement_fails() {
+        for old_cli in [Some("old"), None] {
+            let dir = test_dir("restore");
+            if let Some(body) = old_cli {
+                std::fs::write(dir.join("argbfy"), body).unwrap();
+            }
+            std::fs::create_dir(dir.join("argbfy-gui")).unwrap();
+            let before = file_names(&dir);
+            let err = install_binaries(&release(&["argbfy", "argbfy-gui"]), &dir).unwrap_err();
+            assert!(matches!(err, UpdateError::Io(_)), "{err}");
+            assert_eq!(file_names(&dir), before);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("argbfy")).ok().as_deref(),
+                old_cli
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn archive_without_the_cli_changes_no_file() {
+        let dir = test_dir("no-cli");
+        std::fs::write(dir.join("argbfy-gui"), "old").unwrap();
+        assert!(matches!(
+            install_binaries(&release(&["argbfy-gui"]), &dir),
+            Err(UpdateError::MissingBinaries)
+        ));
+        assert_eq!(std::fs::read(dir.join("argbfy-gui")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_stops_before_the_download_without_a_checksum_file() {
+        let info = ReleaseUpdateInfo {
+            current_version: SemVer::parse("1.0.0").unwrap(),
+            latest_version: SemVer::parse("1.0.1").unwrap(),
+            tag_name: "v1.0.1".into(),
+            release_url: String::new(),
+            release_notes: String::new(),
+            archive_asset: Some(ReleaseAsset {
+                name: "argbfy-linux-x86_64.tar.gz".into(),
+                browser_download_url: "https://example.invalid/a.tar.gz".into(),
+                size: 1,
+            }),
+            checksum_asset: None,
+        };
+        assert!(matches!(
+            install_update(&info),
+            Err(UpdateError::MissingChecksum(ref name)) if name == "argbfy-linux-x86_64.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn updater_refuses_plain_http() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/latest", server.local_addr().unwrap());
+        assert!(matches!(
+            check_for_updates_from(&url, "1.0.0"),
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(download_bytes(&url), Err(UpdateError::Network(_))));
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

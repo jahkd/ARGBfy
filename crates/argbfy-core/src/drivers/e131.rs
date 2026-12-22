@@ -48,6 +48,8 @@ impl E131Controller {
             endpoint.name.clone()
         };
 
+        // Two universes on one host need different keys for their saved sizes.
+        let location = format!("{addr}/universe-{}", endpoint.universe);
         Self {
             endpoint,
             transport,
@@ -61,7 +63,7 @@ impl E131Controller {
                 product_id: 0,
                 firmware: String::new(),
                 serial: String::new(),
-                location: addr,
+                location,
             },
             zones: vec![Zone {
                 name: "Universe Strip".to_string(),
@@ -180,18 +182,18 @@ impl RgbController for E131Controller {
             return Ok(());
         }
         let addr = format!("{}:{}", self.endpoint.host, self.endpoint.port);
-        let start_offset = self.endpoint.start_channel.saturating_sub(1) as usize;
+        let start_offset = (self.endpoint.start_channel.saturating_sub(1) as usize).min(509);
 
-        for (u_idx, chunk) in colors.chunks(E131_LEDS_PER_UNIVERSE).enumerate() {
+        // The first universe starts at start_channel, so it can hold fewer LEDs.
+        let first_len = ((512 - start_offset) / 3).min(E131_LEDS_PER_UNIVERSE);
+        let (first, rest) = colors.split_at(first_len.min(colors.len()));
+        let chunks = std::iter::once(first).chain(rest.chunks(E131_LEDS_PER_UNIVERSE));
+
+        for (u_idx, chunk) in chunks.enumerate() {
             let mut dmx = vec![0u8; 512];
-            let base = if u_idx == 0 { start_offset.min(509) } else { 0 };
-            for (i, c) in chunk.iter().enumerate() {
-                let off = base + i * 3;
-                if off + 2 < 512 {
-                    dmx[off] = c.r;
-                    dmx[off + 1] = c.g;
-                    dmx[off + 2] = c.b;
-                }
+            let base = if u_idx == 0 { start_offset } else { 0 };
+            for (slot, c) in dmx[base..].as_chunks_mut::<3>().0.iter_mut().zip(chunk) {
+                slot.copy_from_slice(&[c.r, c.g, c.b]);
             }
             let universe = self.endpoint.universe.saturating_add(u_idx as u16);
             let pkt = Self::build_universe_packet(universe, self.sequence, &dmx);
@@ -230,5 +232,34 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkts[0].1[113], pkts[0].1[114]]), 1);
         assert_eq!(u16::from_be_bytes([pkts[1].1[113], pkts[1].1[114]]), 2);
         assert_eq!(&pkts[0].1[126..129], &[0x12, 0x34, 0x56]);
+    }
+
+    #[test]
+    fn e131_start_channel_moves_leds_to_the_next_universe() {
+        let udp = Arc::new(MockUdpTransport::new());
+        let ep = E131Endpoint {
+            host: "192.168.1.70".into(),
+            port: 5568,
+            universe: 1,
+            start_channel: 10,
+            led_count: 200,
+            name: String::new(),
+        };
+        let mut ctrl = E131Controller::with_transport(ep, udp.clone());
+        let colors: Vec<Rgb> = (1..=200).map(|i| Rgb::new(i, 0, 255 - i)).collect();
+        ctrl.set_zone_leds(0, &colors).unwrap();
+
+        let pkts = udp.recorded_packets();
+        assert_eq!(pkts.len(), 2);
+        let bytes =
+            |leds: &[Rgb]| -> Vec<u8> { leds.iter().flat_map(|c| [c.r, c.g, c.b]).collect() };
+        // Offset 9 leaves 503 channels, which hold 167 LEDs.
+        let mut first = vec![0u8; 9];
+        first.extend(bytes(&colors[..167]));
+        first.resize(512, 0);
+        assert_eq!(&pkts[0].1[126..], &first[..]);
+        let mut second = bytes(&colors[167..]);
+        second.resize(512, 0);
+        assert_eq!(&pkts[1].1[126..], &second[..]);
     }
 }

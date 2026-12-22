@@ -1,21 +1,24 @@
 //! ARGBfy desktop utility window (eframe/egui).
 
-use crate::backend::{Backend, Outcome, Status, Target};
+use crate::backend::{Backend, DeviceRef, Outcome, Status, Target};
 use crate::icons::window_icon_rgba;
 use crate::instance::WindowCommand;
+use crate::system::{self, Paths, SystemInfo};
+use crate::worker::{Command, Event, Worker};
 use argbfy_core::color::{interpolate_palette, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
+use argbfy_core::controller::{DeviceInfo, DeviceSnapshot};
 use argbfy_core::drivers::DriverRegistry;
 use argbfy_core::profile::{
-    delete_profile, group_profiles, is_builtin, list_profiles, save_profile_to, Profile,
-    ProfileCategory, ProfileEffect,
+    delete_profile, group_profiles, is_builtin, list_profiles_in, save_profile_to,
+    validate_profile_name, Profile, ProfileCategory, ProfileEffect,
 };
 use argbfy_core::updater::{
     check_for_updates, install_update, ReleaseUpdateInfo, UpdateCheckOutcome, UpgradeReport,
 };
 use eframe::egui::{self, Color32, RichText, Stroke};
-use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const ACCENT: Color32 = Color32::from_rgb(0x7c, 0x5c, 0xff);
@@ -23,9 +26,22 @@ const PANEL: Color32 = Color32::from_rgb(0x14, 0x16, 0x22);
 const CARD: Color32 = Color32::from_rgb(0x1c, 0x1f, 0x2e);
 const MUTED: Color32 = Color32::from_rgb(0x8b, 0x90, 0xa8);
 
-const QUICK_SWATCHES: &[&str] = &[
-    "#FFFFFF", "#FFCC88", "#FF0000", "#FF4500", "#FFD000", "#00FF41", "#00D4FF", "#0066FF",
-    "#7B2CBF", "#FF0099", "#440000",
+const OK: Color32 = Color32::from_rgb(0x3d, 0xdc, 0x84);
+const WARN: Color32 = Color32::from_rgb(0xff, 0xb0, 0x20);
+
+/// (color, name for screen readers and the tooltip)
+const QUICK_SWATCHES: &[(&str, &str)] = &[
+    ("#FFFFFF", "White"),
+    ("#FFCC88", "Warm white"),
+    ("#FF0000", "Red"),
+    ("#FF4500", "Orange red"),
+    ("#FFD000", "Yellow"),
+    ("#00FF41", "Green"),
+    ("#00D4FF", "Cyan"),
+    ("#0066FF", "Blue"),
+    ("#7B2CBF", "Purple"),
+    ("#FF0099", "Pink"),
+    ("#440000", "Dark red"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +64,28 @@ enum StudioMode {
 type ProfileFilter = Option<ProfileCategory>;
 
 pub struct ArgbfyApp {
-    backend: Backend,
+    worker: Worker,
+    events: Receiver<Event>,
+    /// Sequence number of the newest lighting or device command.
+    last_command: u64,
+    /// Sequence number of the newest complete command.
+    done: u64,
+    refresh_pending: bool,
+    /// The first status arrived.
+    loaded: bool,
+    worker_stopped: bool,
+    paths: Paths,
+    system: SystemInfo,
+    system_rx: Option<Receiver<SystemInfo>>,
+    system_at: Option<Instant>,
+    /// The window changed a file, so the pending read is possibly too old.
+    system_stale: bool,
     status: Status,
     profiles: Vec<Profile>,
     tab: Tab,
     target: Target,
+    /// The target changed in this frame, so do not send a command to it.
+    target_lost: bool,
     studio_mode: StudioMode,
     solid: Color32,
     hex_input: String,
@@ -70,11 +103,15 @@ pub struct ArgbfyApp {
     filter: ProfileFilter,
     profile_search: String,
     zone_edits: Vec<Vec<usize>>,
+    /// Devices and zone sizes that `zone_edits` belongs to.
+    zone_edits_of: Vec<ZoneKey>,
     cfg_default_lum: u8,
     cfg_curve: LuminosityCurve,
-    startup_profile: String,
+    /// Selection that is not saved. None shows the value from config.toml.
+    startup_choice: Option<Option<String>>,
     wled_new: String,
-    autostart: bool,
+    /// Profile that waits for the confirmation to replace a saved one.
+    pending_save: Option<Profile>,
     message: Option<(String, bool, Instant)>,
     egui_ctx: egui::Context,
     raise_rx: Option<Receiver<WindowCommand>>,
@@ -85,6 +122,12 @@ pub struct ArgbfyApp {
     update_install_rx: Option<Receiver<Result<UpgradeReport, String>>>,
 }
 
+/// Controller key, location and zone sizes.
+type ZoneKey = (String, String, Vec<usize>);
+
+const SYSTEM_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// Longest wait at exit for a command that is not complete.
+const EXIT_WAIT: Duration = Duration::from_secs(3);
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const MESSAGE_TTL: Duration = Duration::from_secs(8);
 
@@ -128,47 +171,46 @@ fn rgb(c: Color32) -> Rgb {
     Rgb::new(c.r(), c.g(), c.b())
 }
 
-fn autostart_path() -> PathBuf {
-    dirs_config_home()
-        .join("autostart")
-        .join("argbfy-gui.desktop")
+fn infos(devices: &[DeviceSnapshot]) -> Vec<&DeviceInfo> {
+    devices.iter().map(|d| &d.info).collect()
 }
 
-fn dirs_config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        })
-}
-
-pub fn autostart_enabled() -> bool {
-    match std::fs::read_to_string(autostart_path()) {
-        Ok(s) => !s.contains("X-GNOME-Autostart-enabled=false") && !s.contains("Hidden=true"),
-        Err(_) => false,
+/// Point the target at the new index of its controller. Returns None when the
+/// controller or the zone is not in the new list.
+fn remap_target(target: Target, old: &[DeviceSnapshot], new: &[DeviceSnapshot]) -> Option<Target> {
+    let Some(index) = target.device() else {
+        return Some(target);
+    };
+    let index = DeviceRef::new(&infos(old), index)?.find(&infos(new))?;
+    match target.zone() {
+        Some(z) if z >= new[index].zones.len() => None,
+        _ => Some(target.with_device(index)),
     }
 }
 
-pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
-    let path = autostart_path();
-    if enabled {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "argbfy-gui".into());
-        std::fs::write(
-            &path,
-            format!(
-                "[Desktop Entry]\nType=Application\nName=ARGBfy Tray\nComment=ARGBfy status icon (starts minimized to the top bar)\nExec={exe} --minimized\nIcon=argbfy\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
-            ),
-        )
-    } else if path.exists() {
-        std::fs::remove_file(path)
-    } else {
-        Ok(())
+/// Name of the saved profile that a new profile with this name replaces.
+fn saved_profile_name(dir: &Path, name: &str) -> Option<String> {
+    let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+    let file = std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let path = e.path();
+        let stem = path.file_stem()?.to_str()?;
+        (path.extension()? == "json" && same(stem)).then(|| stem.to_string())
+    });
+    file.or_else(|| {
+        list_profiles_in(dir)
+            .into_iter()
+            .map(|p| p.name)
+            .find(|n| same(n) && !is_builtin(n))
+    })
+}
+
+/// Text for a watcher key such as "hid:/dev/hidraw4".
+fn resource_label(key: &str) -> String {
+    match key.split_once(':') {
+        Some(("i2c", bus)) => format!("I2C bus {bus}"),
+        Some(("sysfs", led)) => format!("LED {led}"),
+        Some((_, path)) => path.to_string(),
+        None => key.to_string(),
     }
 }
 
@@ -177,18 +219,14 @@ impl ArgbfyApp {
         cc: &eframe::CreationContext<'_>,
         raise_rx: Option<Receiver<WindowCommand>>,
         check_updates_on_start: bool,
-    ) -> Self {
-        apply_theme(&cc.egui_ctx);
-        let mut backend = Backend::new();
-        let status = backend.status();
-        let status_curve = status.curve;
-        let cfg = AppConfig::load();
-        let zone_edits = status
-            .devices
-            .iter()
-            .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
-            .collect();
-        let luminosity = status.luminosity;
+    ) -> Result<Self, String> {
+        let (tx, events) = std::sync::mpsc::channel();
+        let ctx = cc.egui_ctx.clone();
+        let worker = Worker::spawn(Backend::new, move |event| {
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        })
+        .map_err(|e| format!("cannot start the backend thread: {e}"))?;
         let raise_rx = raise_rx.map(|rx| {
             let (tx, bridged_rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
@@ -204,12 +242,37 @@ impl ArgbfyApp {
                 });
             bridged_rx
         });
-        let mut app = Self {
-            backend,
-            status,
-            profiles: list_profiles(),
+        let mut app = Self::build(&cc.egui_ctx, Paths::user(), worker, events, raise_rx);
+        app.refresh();
+        if check_updates_on_start {
+            app.tab = Tab::About;
+            app.start_update_check();
+        }
+        Ok(app)
+    }
+
+    fn build(
+        ctx: &egui::Context,
+        paths: Paths,
+        worker: Worker,
+        events: Receiver<Event>,
+        raise_rx: Option<Receiver<WindowCommand>>,
+    ) -> Self {
+        apply_theme(ctx);
+        let cfg = AppConfig::load_from(&paths.config);
+        Self {
+            worker,
+            events,
+            last_command: 0,
+            done: 0,
+            refresh_pending: false,
+            loaded: false,
+            worker_stopped: false,
+            status: Status::default(),
+            profiles: list_profiles_in(&paths.profiles),
             tab: Tab::Studio,
             target: Target::All,
+            target_lost: false,
             studio_mode: StudioMode::Solid,
             solid: Color32::from_rgb(0x00, 0xd4, 0xff),
             hex_input: "#00D4FF".into(),
@@ -224,52 +287,311 @@ impl ArgbfyApp {
             hw_color: Color32::from_rgb(0x00, 0x66, 0xff),
             hw_use_color: true,
             hw_name: "my-effect".into(),
-            luminosity,
-            curve: status_curve,
+            luminosity: cfg.default_luminosity.min(100),
+            curve: cfg.luminosity_curve,
             lum_dragging: false,
             last_lum_sent: Instant::now(),
             filter: None,
             profile_search: String::new(),
-            zone_edits,
+            zone_edits: Vec::new(),
+            zone_edits_of: Vec::new(),
             cfg_default_lum: cfg.default_luminosity,
             cfg_curve: cfg.luminosity_curve,
-            startup_profile: cfg
-                .startup_profile
-                .clone()
-                .unwrap_or_else(|| "Dark Zero".into()),
+            startup_choice: None,
             wled_new: String::new(),
-            autostart: autostart_enabled(),
+            pending_save: None,
             message: None,
-            egui_ctx: cc.egui_ctx.clone(),
+            egui_ctx: ctx.clone(),
             raise_rx,
             last_refresh: Instant::now(),
-            app_icon_tex: load_app_icon_texture(&cc.egui_ctx),
+            app_icon_tex: load_app_icon_texture(ctx),
             update_state: UpdateState::Idle,
             update_check_rx: None,
             update_install_rx: None,
-        };
-        if check_updates_on_start {
-            app.tab = Tab::About;
-            app.start_update_check();
+            system: SystemInfo {
+                config: cfg,
+                ..SystemInfo::default()
+            },
+            system_rx: None,
+            system_at: None,
+            system_stale: false,
+            paths,
         }
-        app
+    }
+
+    /// Queue a command for the worker thread.
+    fn send(&mut self, command: Command) {
+        self.last_command = self.worker.send(command);
+    }
+
+    /// Queue a command that uses the selected target.
+    fn send_to_target(&mut self, command: Command) {
+        if self.target_lost {
+            self.error("The target changed. Check the target and try again.");
+        } else {
+            self.send(command);
+        }
+    }
+
+    fn working(&self) -> bool {
+        self.done < self.last_command && !self.worker_stopped
     }
 
     fn refresh(&mut self) {
-        self.status = self.backend.status();
-        self.profiles = list_profiles();
-        if !self.lum_dragging {
-            self.luminosity = self.status.luminosity;
+        if !self.refresh_pending && !self.worker_stopped {
+            self.worker.send(Command::Refresh);
+            self.refresh_pending = true;
         }
-        if self.zone_edits.len() != self.status.devices.len() {
-            self.zone_edits = self
-                .status
-                .devices
+    }
+
+    fn poll_events(&mut self) {
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => self.on_event(event),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    if !self.worker_stopped {
+                        self.worker_stopped = true;
+                        self.error("The backend thread stopped. Start ARGBfy again.");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Done { seq, live, result } => {
+                self.done = self.done.max(seq);
+                // A slider sends many commands. Show only their problems.
+                if !live || !matches!(&result, Ok(o) if o.warnings.is_empty()) {
+                    self.report(result);
+                }
+            }
+            Event::Status { seq, status } => {
+                self.done = self.done.max(seq);
+                self.refresh_pending = false;
+                self.last_refresh = Instant::now();
+                self.on_status(seq, status);
+            }
+        }
+    }
+
+    fn on_status(&mut self, seq: u64, status: Status) {
+        match remap_target(self.target, &self.status.devices, &status.devices) {
+            Some(target) => self.target = target,
+            None => {
+                self.target = Target::All;
+                self.target_lost = true;
+                self.error(
+                    "The target controller is not connected. The target is now all controllers.",
+                );
+            }
+        }
+        if !self.loaded {
+            self.curve = status.curve;
+        }
+        // An older status must not move the slider back.
+        let current = seq >= self.last_command && !status.busy;
+        if !self.lum_dragging && (current || !self.loaded) {
+            self.luminosity = status.luminosity;
+        }
+        self.loaded = true;
+        self.status = status;
+        self.profiles = list_profiles_in(&self.paths.profiles);
+        self.sync_zone_edits();
+    }
+
+    /// Read the zone sizes again when the controllers or their zones changed.
+    fn sync_zone_edits(&mut self) {
+        let current: Vec<ZoneKey> = self
+            .status
+            .devices
+            .iter()
+            .map(|d| {
+                (
+                    d.info.config_key(),
+                    d.info.location.clone(),
+                    d.zones.iter().map(|z| z.leds_count).collect(),
+                )
+            })
+            .collect();
+        if current != self.zone_edits_of {
+            // Keep each size that the user typed but did not apply.
+            let typed = |key: &str, location: &str, zone: usize| {
+                let old = self
+                    .zone_edits_of
+                    .iter()
+                    .position(|(k, l, _)| k == key && l == location)?;
+                let edit = *self.zone_edits.get(old)?.get(zone)?;
+                (edit != *self.zone_edits_of[old].2.get(zone)?).then_some(edit)
+            };
+            let edits = current
                 .iter()
-                .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
+                .map(|(key, location, sizes)| {
+                    (0..sizes.len())
+                        .map(|zone| typed(key, location, zone).unwrap_or(sizes[zone]))
+                        .collect()
+                })
                 .collect();
+            self.zone_edits = edits;
+            self.zone_edits_of = current;
         }
-        self.last_refresh = Instant::now();
+    }
+
+    /// Read the system state on a helper thread, because systemctl can block.
+    fn request_system_info(&mut self) {
+        if self.system_rx.is_some() {
+            self.system_stale = true;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.system_rx = Some(rx);
+        self.system_stale = false;
+        let paths = self.paths.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(SystemInfo::read(&paths));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_system_info(&mut self) {
+        if let Some(rx) = &self.system_rx {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.system_rx = None;
+                    self.system_at = Some(Instant::now());
+                    if self.system_stale {
+                        self.request_system_info();
+                    } else {
+                        self.system = info;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.system_rx = None;
+                    self.system_at = Some(Instant::now());
+                }
+            }
+        }
+        let shown = matches!(self.tab, Tab::Settings | Tab::Devices | Tab::Profiles);
+        let due = self
+            .system_at
+            .is_none_or(|t| t.elapsed() >= SYSTEM_REFRESH_INTERVAL);
+        if shown && due && self.system_rx.is_none() {
+            self.request_system_info();
+        }
+    }
+
+    /// Change config.toml. Returns false and shows the error when this fails.
+    fn update_config(&mut self, change: impl FnOnce(&mut AppConfig)) -> bool {
+        let mut cfg = AppConfig::load_from(&self.paths.config);
+        change(&mut cfg);
+        if let Err(e) = cfg.save_to(&self.paths.config) {
+            self.error(e.to_string());
+            return false;
+        }
+        self.system.config = cfg;
+        self.request_system_info();
+        true
+    }
+
+    /// Set or clear the startup profile. The name goes only to config.toml, so a
+    /// name with spaces or quotes cannot make the systemd unit invalid.
+    fn set_startup_profile(&mut self, name: Option<String>) {
+        let value = name.clone();
+        if !self.update_config(|cfg| cfg.startup_profile = value) {
+            return;
+        }
+        self.startup_choice = None;
+        #[cfg(target_os = "linux")]
+        let note = match system::unpin_unit_profile(&self.paths) {
+            Ok(true) => " ARGBfy removed --profile from argbfy.service.",
+            Ok(false) => "",
+            Err(e) => {
+                self.error(format!("ARGBfy cannot change argbfy.service: {e}"));
+                return;
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let note = "";
+        self.info(match name {
+            Some(name) => format!("Set the startup profile to '{name}'.{note}"),
+            None => format!("The daemon applies no profile at the next start.{note}"),
+        });
+    }
+
+    /// Save a custom profile. Ask first when a profile with this name exists.
+    fn save_profile(&mut self, mut profile: Profile) {
+        let name = match validate_profile_name(&profile.name) {
+            Ok(name) => name.to_string(),
+            Err(_) => {
+                self.error("Enter a valid profile name.");
+                return;
+            }
+        };
+        if is_builtin(&name) {
+            self.error(format!(
+                "'{name}' is a built-in profile. Enter a different name."
+            ));
+            return;
+        }
+        match saved_profile_name(&self.paths.profiles, &name) {
+            Some(existing) => {
+                profile.name = existing;
+                self.pending_save = Some(profile);
+            }
+            None => {
+                profile.name = name;
+                self.write_profile(&profile);
+            }
+        }
+    }
+
+    fn write_profile(&mut self, profile: &Profile) {
+        match save_profile_to(&self.paths.profiles, profile) {
+            Ok(path) => {
+                self.profiles = list_profiles_in(&self.paths.profiles);
+                self.info(format!(
+                    "Saved profile '{}' to {}",
+                    profile.name,
+                    path.display()
+                ));
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn replace_dialog(&mut self, ctx: &egui::Context) {
+        let Some(profile) = self.pending_save.take() else {
+            return;
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("replace-profile")).show(ctx, |ui| {
+            ui.label(
+                RichText::new(format!("Replace profile '{}'?", profile.name))
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.label("ARGBfy cannot restore the current profile.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Replace").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        match choice {
+            Some(true) => self.write_profile(&profile),
+            Some(false) => {}
+            None if modal.should_close() => {}
+            None => self.pending_save = Some(profile),
+        }
     }
 
     fn report(&mut self, result: Result<Outcome, String>) {
@@ -280,11 +602,10 @@ impl ArgbfyApp {
                 } else {
                     format!("{} - {}", o.message, o.warnings.join(" | "))
                 };
-                self.message = Some((text, false, Instant::now()));
+                self.info(text);
             }
-            Err(e) => self.message = Some((e, true, Instant::now())),
+            Err(e) => self.error(e),
         }
-        self.refresh();
     }
 
     fn info(&mut self, msg: impl Into<String>) {
@@ -354,16 +675,24 @@ impl ArgbfyApp {
                 });
                 ui.add_space(14.0);
 
-                let (badge, color) = if self.status.daemon {
-                    ("Daemon connected", Color32::from_rgb(0x3d, 0xdc, 0x84))
+                let (badge, color) = if !self.loaded {
+                    ("Detecting controllers", MUTED)
+                } else if self.status.busy {
+                    ("Daemon busy", WARN)
+                } else if self.status.daemon {
+                    ("Daemon connected", OK)
                 } else {
-                    ("Direct HID", Color32::from_rgb(0xff, 0xb0, 0x20))
+                    ("Direct HID", WARN)
                 };
                 ui.horizontal(|ui| {
                     let (dot, _) =
                         ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 4.0, color);
                     ui.label(RichText::new(badge).color(color).size(13.0));
+                    if self.working() || !self.loaded {
+                        ui.add(egui::Spinner::new().size(13.0))
+                            .on_hover_text("ARGBfy waits for the controllers.");
+                    }
                 });
                 ui.label(
                     RichText::new(format!(
@@ -418,7 +747,7 @@ impl ArgbfyApp {
                             .size(11.0),
                     );
                     if let Some((msg, is_err, at)) = &self.message {
-                        if at.elapsed() < Duration::from_secs(8) {
+                        if at.elapsed() < MESSAGE_TTL {
                             ui.label(RichText::new(msg).size(12.0).color(if *is_err {
                                 Color32::from_rgb(0xff, 0x6b, 0x6b)
                             } else {
@@ -439,12 +768,14 @@ impl ArgbfyApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Luminosity").strong());
-                    let slider = ui.add(
-                        egui::Slider::new(&mut self.luminosity, 0..=100)
-                            .suffix("%")
-                            .trailing_fill(true),
-                    );
+                    let label = ui.label(RichText::new("Luminosity").strong());
+                    let slider = ui
+                        .add(
+                            egui::Slider::new(&mut self.luminosity, 0..=100)
+                                .suffix("%")
+                                .trailing_fill(true),
+                        )
+                        .labelled_by(label.id);
                     if slider.dragged() {
                         self.lum_dragging = true;
                     }
@@ -453,21 +784,14 @@ impl ArgbfyApp {
                         && slider.dragged()
                         && self.last_lum_sent.elapsed() > Duration::from_millis(120);
                     if released || live {
-                        let r = self.backend.set_luminosity(self.luminosity, self.curve);
+                        self.send(Command::SetLuminosity {
+                            luminosity: self.luminosity,
+                            curve: self.curve,
+                            live: !released,
+                        });
                         self.last_lum_sent = Instant::now();
                         if released {
                             self.lum_dragging = false;
-                        }
-                        match r {
-                            Ok(out) => {
-                                if !out.warnings.is_empty() {
-                                    self.info(out.warnings.join(" | "));
-                                }
-                                if released {
-                                    self.refresh();
-                                }
-                            }
-                            Err(e) => self.error(e),
                         }
                     }
                     ui.separator();
@@ -487,8 +811,11 @@ impl ArgbfyApp {
                         curve_changed = true;
                     }
                     if curve_changed {
-                        let r = self.backend.set_luminosity(self.luminosity, self.curve);
-                        self.report(r);
+                        self.send(Command::SetLuminosity {
+                            luminosity: self.luminosity,
+                            curve: self.curve,
+                            live: false,
+                        });
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -500,13 +827,12 @@ impl ArgbfyApp {
                             )
                             .clicked()
                         {
-                            let r = self.backend.apply_profile(
-                                "Dark Zero",
-                                None,
-                                self.curve,
-                                Target::All,
-                            );
-                            self.report(r);
+                            self.send(Command::ApplyProfile {
+                                name: "Dark Zero".into(),
+                                luminosity: None,
+                                curve: self.curve,
+                                target: Target::All,
+                            });
                         }
                     });
                 });
@@ -609,18 +935,9 @@ impl ArgbfyApp {
             ui.add_space(8.0);
             ui.label(RichText::new("Quick swatches").strong());
             ui.horizontal_wrapped(|ui| {
-                for s in QUICK_SWATCHES {
-                    let c: Rgb = s.parse().unwrap();
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 6.0, c32(c));
-                    ui.painter().rect_stroke(
-                        rect,
-                        6.0,
-                        Stroke::new(1.0_f32, Color32::from_gray(70)),
-                        egui::StrokeKind::Inside,
-                    );
-                    if resp.on_hover_text(*s).clicked() {
+                for (hex, name) in QUICK_SWATCHES {
+                    let c: Rgb = hex.parse().unwrap();
+                    if swatch(ui, c, name, hex).clicked() {
                         self.solid = c32(c);
                         self.hex_input = c.to_hex();
                     }
@@ -634,13 +951,12 @@ impl ArgbfyApp {
                 )
                 .clicked()
             {
-                let r = self.backend.set_color(
-                    rgb(self.solid),
-                    self.luminosity,
-                    self.curve,
-                    self.target,
-                );
-                self.report(r);
+                self.send_to_target(Command::SetColor {
+                    color: rgb(self.solid),
+                    luminosity: self.luminosity,
+                    curve: self.curve,
+                    target: self.target,
+                });
             }
         });
     }
@@ -708,41 +1024,28 @@ impl ArgbfyApp {
                     )
                     .clicked()
                 {
-                    let r = self.backend.apply_gradient(
-                        &palette,
-                        self.cycle_leds,
-                        self.luminosity,
-                        self.curve,
-                        self.target,
-                    );
-                    self.report(r);
+                    self.send_to_target(Command::ApplyGradient {
+                        palette: palette.clone(),
+                        cycle_leds: self.cycle_leds,
+                        luminosity: self.luminosity,
+                        curve: self.curve,
+                        target: self.target,
+                    });
                 }
                 ui.separator();
                 ui.label("Save as profile");
                 ui.add(egui::TextEdit::singleline(&mut self.gradient_name).desired_width(150.0));
                 if ui.button("Save").clicked() {
-                    let name = self.gradient_name.trim().to_string();
-                    if name.is_empty() || name.contains('/') {
-                        self.error("Enter a valid profile name.");
-                    } else {
-                        let p = Profile {
-                            name: name.clone(),
-                            category: ProfileCategory::Custom,
-                            description: format!("Custom gradient ({} stops)", palette.len()),
-                            effect: ProfileEffect::Gradient {
-                                palette: palette.clone(),
-                                cycle_leds: self.cycle_leds,
-                            },
-                            luminosity: 100,
-                        };
-                        match save_profile_to(&AppConfig::profiles_dir(), &p) {
-                            Ok(path) => {
-                                self.profiles = list_profiles();
-                                self.info(format!("Saved profile '{name}' to {}", path.display()));
-                            }
-                            Err(e) => self.error(e.to_string()),
-                        }
-                    }
+                    self.save_profile(Profile {
+                        name: self.gradient_name.clone(),
+                        category: ProfileCategory::Custom,
+                        description: format!("Custom gradient ({} stops)", palette.len()),
+                        effect: ProfileEffect::Gradient {
+                            palette: palette.clone(),
+                            cycle_leds: self.cycle_leds,
+                        },
+                        luminosity: 100,
+                    });
                 }
             });
         });
@@ -806,13 +1109,12 @@ impl ArgbfyApp {
                         } else {
                             None
                         };
-                        let r = self.backend.set_mode(
-                            &mode,
+                        self.send_to_target(Command::SetMode {
+                            mode,
                             color,
-                            Some(self.luminosity),
-                            self.target.device(),
-                        );
-                        self.report(r);
+                            luminosity: self.luminosity,
+                            device: self.target.device(),
+                        });
                     }
                 }
                 ui.separator();
@@ -820,32 +1122,17 @@ impl ArgbfyApp {
                 ui.add(egui::TextEdit::singleline(&mut self.hw_name).desired_width(150.0));
                 if ui.button("Save").clicked() {
                     if let Some(mode) = self.hw_mode.clone() {
-                        let name = self.hw_name.trim().to_string();
-                        if name.is_empty() || name.contains('/') {
-                            self.error("Enter a valid profile name.");
-                        } else {
-                            let p = Profile {
-                                name: name.clone(),
-                                category: ProfileCategory::Custom,
-                                description: format!("Hardware effect '{mode}'"),
-                                effect: ProfileEffect::HardwareMode {
-                                    mode,
-                                    color: if supports_color && self.hw_use_color {
-                                        Some(rgb(self.hw_color))
-                                    } else {
-                                        None
-                                    },
-                                },
-                                luminosity: 100,
-                            };
-                            match save_profile_to(&AppConfig::profiles_dir(), &p) {
-                                Ok(_) => {
-                                    self.profiles = list_profiles();
-                                    self.info(format!("Saved profile '{name}'"));
-                                }
-                                Err(e) => self.error(e.to_string()),
-                            }
-                        }
+                        self.save_profile(Profile {
+                            name: self.hw_name.clone(),
+                            category: ProfileCategory::Custom,
+                            description: format!("Hardware effect '{mode}'"),
+                            effect: ProfileEffect::HardwareMode {
+                                mode,
+                                color: (supports_color && self.hw_use_color)
+                                    .then(|| rgb(self.hw_color)),
+                            },
+                            luminosity: 100,
+                        });
                     }
                 }
             });
@@ -870,13 +1157,11 @@ impl ArgbfyApp {
                 self.profile_search.clear();
             }
             if ui.button("Reload list").clicked() {
-                self.profiles = list_profiles();
+                self.profiles = list_profiles_in(&self.paths.profiles);
             }
         });
         ui.add_space(8.0);
-        let startup = AppConfig::load()
-            .startup_profile
-            .unwrap_or_else(|| "Dark Zero".into());
+        let startup = self.system.config.startup_profile.clone();
         let visible = filter_profiles(&profiles, self.filter, &self.profile_search);
         if visible.is_empty() {
             ui.label(RichText::new("No matching profiles.").color(MUTED));
@@ -909,7 +1194,9 @@ impl ArgbfyApp {
                             .active_profile
                             .as_deref()
                             .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
-                        let is_startup = startup.eq_ignore_ascii_case(&p.name);
+                        let is_startup = startup
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&p.name));
                         profile_card(ui, p, card_w, custom, active, is_startup, &mut action);
                     }
                 });
@@ -920,25 +1207,16 @@ impl ArgbfyApp {
 
         if let Some((kind, name)) = action {
             match kind {
-                0 => {
-                    let r = self.backend.apply_profile(
-                        &name,
-                        Some(self.luminosity),
-                        self.curve,
-                        Target::All,
-                    );
-                    self.report(r);
-                }
-                1 => match set_startup_profile(&name) {
-                    Ok(msg) => {
-                        self.startup_profile = name.clone();
-                        self.info(msg);
-                    }
-                    Err(e) => self.error(e),
-                },
+                0 => self.send(Command::ApplyProfile {
+                    name,
+                    luminosity: Some(self.luminosity),
+                    curve: self.curve,
+                    target: Target::All,
+                }),
+                1 => self.set_startup_profile(Some(name)),
                 _ => match delete_profile(&name) {
                     Ok(_) => {
-                        self.profiles = list_profiles();
+                        self.profiles = list_profiles_in(&self.paths.profiles);
                         self.info(format!("Deleted profile '{name}'"));
                     }
                     Err(e) => self.error(e.to_string()),
@@ -951,31 +1229,24 @@ impl ArgbfyApp {
         ui.horizontal(|ui| {
             ui.heading("Devices & Zones");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh / Rescan").clicked() {
-                    let r = self.backend.reload();
-                    self.zone_edits.clear();
-                    self.report(r);
-                    self.zone_edits = self
-                        .status
-                        .devices
-                        .iter()
-                        .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
-                        .collect();
+                let rescan = egui::Button::new("Refresh / Rescan");
+                if ui.add_enabled(!self.working(), rescan).clicked() {
+                    self.zone_edits_of.clear();
+                    self.send(Command::Reload);
                 }
             });
         });
         ui.add_space(6.0);
+        if !self.loaded {
+            ui.label("ARGBfy detects the controllers now.");
+            return;
+        }
+        self.setup_help(ui);
         if self.status.devices.is_empty() {
             ui.label("No supported controllers detected.");
             return;
         }
         let devices = self.status.devices.clone();
-        if self.zone_edits.len() != devices.len() {
-            self.zone_edits = devices
-                .iter()
-                .map(|d| d.zones.iter().map(|z| z.leds_count).collect())
-                .collect();
-        }
         let mut pending: Option<(usize, usize, usize)> = None;
         {
             for (di, d) in devices.iter().enumerate() {
@@ -1031,8 +1302,10 @@ impl ArgbfyApp {
                                     .color(MUTED)
                                     .size(12.0),
                                 );
-                                if z.is_resizable() {
-                                    let edit = &mut self.zone_edits[di][zi];
+                                let edit = self.zone_edits.get_mut(di).and_then(|d| d.get_mut(zi));
+                                if !z.is_resizable() {
+                                    ui.label(RichText::new("fixed").color(MUTED).size(12.0));
+                                } else if let Some(edit) = edit {
                                     let max = z.leds_max.min(u32::MAX as usize) as u32;
                                     let mut v = *edit as u32;
                                     if ui
@@ -1052,8 +1325,6 @@ impl ArgbfyApp {
                                     if ui.button("Apply & Save").clicked() {
                                         pending = Some((di, zi, *edit));
                                     }
-                                } else {
-                                    ui.label(RichText::new("fixed").color(MUTED).size(12.0));
                                 }
                             });
                         }
@@ -1061,9 +1332,65 @@ impl ArgbfyApp {
                 ui.add_space(10.0);
             }
         }
-        if let Some((d, z, size)) = pending {
-            let r = self.backend.resize_zone(d, z, size);
-            self.report(r);
+        if let Some((device, zone, size)) = pending {
+            self.send(Command::ResizeZone { device, zone, size });
+        }
+    }
+
+    /// Show what to do when devices cannot be opened or when no daemon runs.
+    fn setup_help(&mut self, ui: &mut egui::Ui) {
+        let locked = &self.status.inaccessible;
+        if !locked.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("ARGBfy cannot open these devices")
+                        .strong()
+                        .color(WARN),
+                );
+                for key in locked {
+                    ui.label(RichText::new(resource_label(key)).monospace());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    ui.label("Install the udev rules. Then disconnect and connect the device.");
+                    copy_block(ui, system::UDEV_COMMANDS);
+                }
+                #[cfg(not(target_os = "linux"))]
+                ui.label("Close other RGB programs. Then click Refresh / Rescan.");
+            });
+            ui.add_space(10.0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let info = &self.system.linux;
+            let read = self.system_at.is_some();
+            if read && locked.is_empty() && self.status.devices.is_empty() && info.rules.is_none() {
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new("The udev rules are not installed")
+                            .strong()
+                            .color(WARN),
+                    );
+                    ui.label("Without the rules, a normal user cannot open USB controllers.");
+                    copy_block(ui, system::UDEV_COMMANDS);
+                });
+                ui.add_space(10.0);
+            }
+            if read && !self.status.daemon {
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new("The daemon does not run")
+                            .strong()
+                            .color(WARN),
+                    );
+                    ui.label(
+                        "Software effects do not move. ARGBfy does not apply the startup profile or restore the lighting after a resume.",
+                    );
+                    ui.label("Start the daemon now and at each login:");
+                    copy_block(ui, &info.service_commands());
+                });
+                ui.add_space(10.0);
+            }
         }
     }
 
@@ -1086,15 +1413,13 @@ impl ArgbfyApp {
                     ui.selectable_value(&mut self.cfg_curve, LuminosityCurve::Linear, "Linear");
                 });
                 if ui.button("Save defaults").clicked() {
-                    let mut cfg = AppConfig::load();
-                    cfg.default_luminosity = self.cfg_default_lum;
-                    cfg.luminosity_curve = self.cfg_curve;
-                    match cfg.save() {
-                        Ok(()) => {
-                            self.curve = self.cfg_curve;
-                            self.info("Saved defaults to config.toml");
-                        }
-                        Err(e) => self.error(e.to_string()),
+                    let (luminosity, curve) = (self.cfg_default_lum, self.cfg_curve);
+                    if self.update_config(|cfg| {
+                        cfg.default_luminosity = luminosity;
+                        cfg.luminosity_curve = curve;
+                    }) {
+                        self.curve = curve;
+                        self.info("Saved defaults to config.toml");
                     }
                 }
             });
@@ -1102,41 +1427,50 @@ impl ArgbfyApp {
             card(ui, |ui| {
                 ui.label(RichText::new("Startup profile").strong());
                 ui.horizontal(|ui| {
+                    const NONE: &str = "None (keep the controller effect)";
+                    let mut choice = self
+                        .startup_choice
+                        .clone()
+                        .unwrap_or_else(|| self.system.config.startup_profile.clone());
+                    let before = choice.clone();
                     egui::ComboBox::from_id_salt("startup")
-                        .selected_text(self.startup_profile.clone())
+                        .selected_text(choice.clone().unwrap_or_else(|| NONE.into()))
+                        .width(260.0)
                         .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut choice, None, NONE);
                             for p in &self.profiles {
-                                ui.selectable_value(
-                                    &mut self.startup_profile,
-                                    p.name.clone(),
-                                    &p.name,
-                                );
+                                ui.selectable_value(&mut choice, Some(p.name.clone()), &p.name);
                             }
                         });
+                    if choice != before {
+                        self.startup_choice = Some(choice.clone());
+                    }
                     if ui.button("Set startup profile").clicked() {
-                        let name = self.startup_profile.clone();
-                        match set_startup_profile(&name) {
-                            Ok(m) => self.info(m),
-                            Err(e) => self.error(e),
-                        }
+                        self.set_startup_profile(choice);
                     }
                 });
-                ui.label(RichText::new("ARGBfy saves this to config.toml and to the argbfy.service user unit. The daemon uses it at the next start.").color(MUTED).size(12.0));
+                ui.label(
+                    RichText::new(
+                        "ARGBfy saves this to config.toml. The daemon uses it at the next start.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
             });
             ui.add_space(10.0);
             card(ui, |ui| {
                 ui.label(RichText::new("WLED network endpoints").strong());
-                let cfg = AppConfig::load();
-                let mut remove: Option<usize> = None;
-                for (i, ep) in cfg.wled_endpoints.iter().enumerate() {
+                let endpoints = &self.system.config.wled_endpoints;
+                let mut remove: Option<String> = None;
+                for ep in endpoints {
                     ui.horizontal(|ui| {
                         ui.label(ep);
                         if ui.small_button("Remove").clicked() {
-                            remove = Some(i);
+                            remove = Some(ep.clone());
                         }
                     });
                 }
-                if cfg.wled_endpoints.is_empty() {
+                if endpoints.is_empty() {
                     ui.label(RichText::new("No WLED endpoints configured.").color(MUTED));
                 }
                 ui.horizontal(|ui| {
@@ -1148,47 +1482,40 @@ impl ArgbfyApp {
                     if ui.button("Add").clicked() {
                         let host = self.wled_new.trim().to_string();
                         if !host.is_empty() {
-                            let mut cfg = AppConfig::load();
-                            if !cfg.wled_endpoints.contains(&host) {
-                                cfg.wled_endpoints.push(host);
+                            let saved = self.update_config(|cfg| {
+                                if !cfg.wled_endpoints.contains(&host) {
+                                    cfg.wled_endpoints.push(host);
+                                }
+                            });
+                            if saved {
+                                self.wled_new.clear();
+                                self.send(Command::Reload);
                             }
-                            let _ = cfg.save();
-                            self.wled_new.clear();
-                            let r = self.backend.reload();
-                            self.report(r);
                         }
                     }
                 });
-                if let Some(i) = remove {
-                    let mut cfg = AppConfig::load();
-                    if i < cfg.wled_endpoints.len() {
-                        cfg.wled_endpoints.remove(i);
-                        let _ = cfg.save();
-                        let r = self.backend.reload();
-                        self.report(r);
+                if let Some(host) = remove {
+                    if self.update_config(|cfg| cfg.wled_endpoints.retain(|e| *e != host)) {
+                        self.send(Command::Reload);
                     }
                 }
             });
             ui.add_space(10.0);
             card(ui, |ui| {
                 ui.label(RichText::new("SMBus / I2C probing (RAM & GPU)").strong());
-                let mut cfg = AppConfig::load();
-                let mut enabled = cfg.smbus_enabled;
-                if ui
+                let mut enabled = self.system.config.smbus_enabled;
+                let changed = ui
                     .checkbox(
                         &mut enabled,
                         "Enable Linux /dev/i2c-* probing for DRAM and GPU RGB",
                     )
-                    .changed()
-                {
-                    cfg.smbus_enabled = enabled;
-                    let _ = cfg.save();
-                    let r = self.backend.reload();
-                    self.report(r);
+                    .changed();
+                if changed && self.update_config(|cfg| cfg.smbus_enabled = enabled) {
+                    self.send(Command::Reload);
                 }
                 ui.label(
                     RichText::new(
-                        "This is off by default. Access without root requires the i2c-dev udev rules.",
+                        "This is off by default and works on Linux only. Access without root requires the rules from 'argbfy udev --smbus'.",
                     )
                     .color(MUTED)
                     .size(12.0),
@@ -1197,17 +1524,17 @@ impl ArgbfyApp {
             ui.add_space(10.0);
             card(ui, |ui| {
                 ui.label(RichText::new("Desktop integration").strong());
-                let mut auto = self.autostart;
-                if ui
-                    .checkbox(
-                        &mut auto,
-                        "Start ARGBfy minimized to the top-bar tray on login",
-                    )
-                    .changed()
-                {
-                    match set_autostart(auto) {
+                let mut auto = self.system.autostart;
+                let label = if cfg!(target_os = "linux") {
+                    "Start ARGBfy minimized to the top-bar tray on login"
+                } else {
+                    "Start the ARGBfy daemon at login"
+                };
+                if ui.checkbox(&mut auto, label).changed() {
+                    match system::set_autostart(&self.paths, auto) {
                         Ok(()) => {
-                            self.autostart = auto;
+                            self.system.autostart = auto;
+                            self.request_system_info();
                             self.info(if auto {
                                 "Autostart is on"
                             } else {
@@ -1217,8 +1544,9 @@ impl ArgbfyApp {
                         Err(e) => self.error(e.to_string()),
                     }
                 }
+                #[cfg(target_os = "linux")]
                 ui.label(
-                    RichText::new(autostart_path().display().to_string())
+                    RichText::new(self.paths.autostart.display().to_string())
                         .color(MUTED)
                         .size(12.0)
                         .monospace(),
@@ -1227,95 +1555,53 @@ impl ArgbfyApp {
             ui.add_space(10.0);
             card(ui, |ui| {
                 ui.label(RichText::new("Daemon & permissions").strong());
-                ui.label(format!(
-                    "Daemon: {}  |  socket {}",
-                    if self.status.daemon {
-                        "connected"
-                    } else {
-                        "not running (direct HID)"
-                    },
-                    AppConfig::default_socket_path().display()
-                ));
-                let svc = std::process::Command::new("systemctl")
-                    .args(["--user", "is-active", "argbfy.service"])
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_else(|| "unknown".into());
-                ui.label(format!("argbfy.service: {svc}"));
-                let rules = PathBuf::from("/etc/udev/rules.d/60-argbfy.rules");
-                ui.label(format!(
-                    "udev rules: {} ({})",
-                    rules.display(),
-                    if rules.exists() {
-                        "installed"
-                    } else {
-                        "not installed"
-                    }
-                ));
-                egui::CollapsingHeader::new("View udev rules for supported controllers").show(
-                    ui,
-                    |ui| {
-                        let text = if rules.exists() {
-                            std::fs::read_to_string(&rules).unwrap_or_default()
-                        } else {
-                            DriverRegistry::new().generate_udev_rules()
-                        };
-                        egui::ScrollArea::vertical()
-                            .max_height(220.0)
-                            .id_salt("udev")
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(text).monospace().size(11.0));
-                            });
-                    },
-                );
+                #[cfg(unix)]
+                let address = format!("socket {}", AppConfig::default_socket_path().display());
+                #[cfg(not(unix))]
+                let address = format!("127.0.0.1:{}", argbfy_core::ipc::DEFAULT_TCP_PORT);
+                let state = if self.status.busy {
+                    "busy"
+                } else if self.status.daemon {
+                    "connected"
+                } else {
+                    "not running (direct HID)"
+                };
+                ui.label(format!("Daemon: {state}  |  {address}"));
+                #[cfg(target_os = "linux")]
+                self.linux_permissions(ui);
             });
         }
     }
-}
 
-/// Persist the startup profile in config.toml and update argbfy.service ExecStart if present.
-pub fn set_startup_profile(name: &str) -> Result<String, String> {
-    let mut cfg = AppConfig::load();
-    cfg.startup_profile = Some(name.to_string());
-    cfg.save().map_err(|e| e.to_string())?;
-    let unit = dirs_config_home().join("systemd/user/argbfy.service");
-    let mut note = String::new();
-    if unit.exists() {
-        let text = std::fs::read_to_string(&unit).map_err(|e| e.to_string())?;
-        let mut changed = false;
-        let new_text: Vec<String> = text
-            .lines()
-            .map(|line| {
-                if line.trim_start().starts_with("ExecStart=") {
-                    changed = true;
-                    let (prefix, rest) = line.split_once(" daemon").unwrap_or((line, ""));
-                    let bin = rest
-                        .split_whitespace()
-                        .position(|t| t == "--socket")
-                        .map(|_| String::new())
-                        .unwrap_or_default();
-                    let _ = bin;
-                    format!("{prefix} daemon --profile \"{name}\"")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        if changed {
-            std::fs::write(&unit, new_text.join("\n") + "\n").map_err(|e| e.to_string())?;
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .status();
-            note = " and argbfy.service".into();
+    #[cfg(target_os = "linux")]
+    fn linux_permissions(&self, ui: &mut egui::Ui) {
+        let info = &self.system.linux;
+        if self.system_at.is_none() {
+            ui.label("ARGBfy reads the service state now.");
+            return;
         }
+        ui.label(format!("argbfy.service: {}", info.service));
+        ui.label(match &info.rules {
+            Some(path) => format!("udev rules: installed ({})", path.display()),
+            None => "udev rules: not installed".to_string(),
+        });
+        if info.rules_outdated {
+            ui.label(
+                RichText::new("The udev rules file differs from the rules of this version.")
+                    .color(WARN),
+            );
+        }
+        egui::CollapsingHeader::new("View udev rules for supported controllers").show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .id_salt("udev")
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&info.rules_text).monospace().size(11.0));
+                });
+        });
     }
-    Ok(format!(
-        "Set the startup profile to '{name}' in config.toml{note}."
-    ))
 }
 
-/// Compact fixed-size profile card: preview banner, name + badges, action buttons.
 /// Profiles matching the category filter (None = all) and a case-insensitive
 /// search over name and description.
 pub fn filter_profiles(profiles: &[Profile], filter: ProfileFilter, search: &str) -> Vec<Profile> {
@@ -1352,6 +1638,7 @@ pub fn profile_grid_columns(avail: f32, gap: f32) -> usize {
         .clamp(1.0_f32, 4.0_f32) as usize
 }
 
+/// Compact fixed-size profile card: preview banner, name + badges, action buttons.
 #[allow(clippy::too_many_arguments)]
 fn profile_card(
     ui: &mut egui::Ui,
@@ -1364,7 +1651,18 @@ fn profile_card(
 ) {
     let pad = 10.0;
     let height = 124.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    // The card is painted, so give screen readers its text.
+    resp.widget_info(|| {
+        let mut text = p.name.clone();
+        if active {
+            text.push_str(", active");
+        }
+        if is_startup {
+            text.push_str(", startup");
+        }
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text)
+    });
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 10.0, CARD);
     painter.rect_stroke(
@@ -1431,17 +1729,9 @@ fn profile_card(
         right -= 8.0;
     }
     if is_startup {
-        let g = painter.layout_no_wrap(
-            "startup".into(),
-            small.clone(),
-            Color32::from_rgb(0x3d, 0xdc, 0x84),
-        );
+        let g = painter.layout_no_wrap("startup".into(), small.clone(), OK);
         right -= g.size().x;
-        painter.galley(
-            egui::pos2(right, mid_y + 2.0),
-            g,
-            Color32::from_rgb(0x3d, 0xdc, 0x84),
-        );
+        painter.galley(egui::pos2(right, mid_y + 2.0), g, OK);
     }
 
     // Bottom: action buttons.
@@ -1456,15 +1746,50 @@ fn profile_card(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 6.0;
+    // The buttons of all cards have equal text. Add the profile name for screen
+    // readers.
+    let mut button = |button: egui::Button<'_>, verb: &str, kind: u8| {
+        let resp = child.add(button);
+        resp.widget_info(|| {
+            let text = format!("{verb} {}", p.name);
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text)
+        });
+        if resp.clicked() {
+            *action = Some((kind, p.name.clone()));
+        }
+    };
     let apply = egui::Button::new(RichText::new("Apply").color(Color32::WHITE)).fill(ACCENT);
-    if child.add(apply).clicked() {
-        *action = Some((0, p.name.clone()));
+    button(apply, "Apply", 0);
+    button(egui::Button::new("Set startup"), "Set startup profile", 1);
+    if custom {
+        button(egui::Button::new("Delete"), "Delete", 2);
     }
-    if child.button("Set startup").clicked() {
-        *action = Some((1, p.name.clone()));
-    }
-    if custom && child.button("Delete").clicked() {
-        *action = Some((2, p.name.clone()));
+}
+
+/// Color button with a name for screen readers and a ring for keyboard focus.
+fn swatch(ui: &mut egui::Ui, color: Rgb, name: &str, hex: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+    let text = format!("{name} {hex}");
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, ui.is_enabled(), &text)
+    });
+    ui.painter().rect_filled(rect, 6.0, c32(color));
+    let ring = if resp.has_focus() {
+        Stroke::new(2.0_f32, ACCENT)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_gray(70))
+    };
+    ui.painter()
+        .rect_stroke(rect, 6.0, ring, egui::StrokeKind::Outside);
+    resp.on_hover_text(text)
+}
+
+/// Commands in a monospace font with a Copy button.
+#[cfg(target_os = "linux")]
+fn copy_block(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).monospace().size(12.0));
+    if ui.button("Copy").clicked() {
+        ui.ctx().copy_text(text.to_string());
     }
 }
 
@@ -1573,7 +1898,7 @@ fn paint_ring(p: &egui::Painter, rect: egui::Rect) {
     let c = rect.center();
     let colors = [
         Color32::from_rgb(0xff, 0x2d, 0x95),
-        Color32::from_rgb(0xff, 0xb0, 0x20),
+        WARN,
         Color32::from_rgb(0x2e, 0xe6, 0x8a),
         Color32::from_rgb(0x22, 0xc3, 0xff),
         Color32::from_rgb(0x8a, 0x4d, 0xff),
@@ -1635,6 +1960,8 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.inactive.corner_radius = 6.0.into();
     visuals.widgets.hovered.corner_radius = 6.0.into();
     visuals.widgets.active.corner_radius = 6.0.into();
+    // The panel colors are dark. Do not follow a light system theme.
+    ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals(visuals);
 }
 
@@ -1826,7 +2153,7 @@ impl ArgbfyApp {
                             RichText::new(format!(
                                 "You have the latest version (installed v{current}, latest v{latest})."
                             ))
-                            .color(Color32::from_rgb(0x3d, 0xdc, 0x84)),
+                            .color(OK),
                         );
                     }
                     UpdateState::Available(info) => {
@@ -1858,7 +2185,7 @@ impl ArgbfyApp {
                                         RichText::new(
                                             "This release has no package for this OS and architecture.",
                                         )
-                                        .color(Color32::from_rgb(0xff, 0xb0, 0x20)),
+                                        .color(WARN),
                                     );
                                 }
                                 if !info.release_notes.trim().is_empty() {
@@ -1907,7 +2234,7 @@ impl ArgbfyApp {
                                 "Installed ARGBfy v{}. Restart the GUI window to run the new binary.",
                                 report.installed_version
                             ))
-                            .color(Color32::from_rgb(0x3d, 0xdc, 0x84)),
+                            .color(OK),
                         );
                         for note in &report.notes {
                             ui.label(RichText::new(format!("- {note}")).size(12.0).color(MUTED));
@@ -1916,7 +2243,7 @@ impl ArgbfyApp {
                     UpdateState::Error(err) => {
                         ui.label(
                             RichText::new(format!("Update check or install failed: {err}"))
-                                .color(Color32::from_rgb(0xff, 0xb0, 0x20)),
+                                .color(WARN),
                         );
                     }
                 }
@@ -1959,6 +2286,26 @@ impl ArgbfyApp {
 
 impl eframe::App for ArgbfyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The process ends after this call. Let the last command finish.
+        let end = Instant::now() + EXIT_WAIT;
+        while self.working() {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(event) => self.on_event(event),
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+impl ArgbfyApp {
+    fn frame(&mut self, ctx: &egui::Context) {
+        self.target_lost = false;
+        self.poll_events();
         let pending_cmds: Vec<WindowCommand> = self
             .raise_rx
             .as_ref()
@@ -1968,6 +2315,10 @@ impl eframe::App for ArgbfyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // A Wayland window cannot raise itself. Ask the shell for a notice.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
             if pending_cmds.contains(&WindowCommand::CheckUpdates) {
                 self.tab = Tab::About;
                 if !matches!(
@@ -1979,6 +2330,7 @@ impl eframe::App for ArgbfyApp {
             }
         }
         self.poll_update_channels();
+        self.poll_system_info();
         if self.last_refresh.elapsed() >= STATUS_REFRESH_INTERVAL {
             self.refresh();
         }
@@ -1991,8 +2343,14 @@ impl eframe::App for ArgbfyApp {
             None => None,
         };
         let update_in_flight = self.update_check_rx.is_some() || self.update_install_rx.is_some();
+        // The worker thread requests a repaint when the status arrives.
+        let since_refresh = if self.refresh_pending {
+            Duration::ZERO
+        } else {
+            self.last_refresh.elapsed()
+        };
         ctx.request_repaint_after(next_repaint_delay(
-            self.last_refresh.elapsed(),
+            since_refresh,
             message_age,
             update_in_flight,
         ));
@@ -2017,6 +2375,7 @@ impl eframe::App for ArgbfyApp {
                         Tab::About => self.about_tab(ui),
                     });
             });
+        self.replace_dialog(ctx);
     }
 }
 
@@ -2048,7 +2407,7 @@ pub fn run_window(
                 cc,
                 Some(raise_rx),
                 check_updates_on_start,
-            )))
+            )?))
         }),
     )
     .map_err(|e| e.to_string())
@@ -2201,5 +2560,303 @@ mod tests {
             false,
         );
         assert_eq!(toast_d, Duration::from_millis(400));
+    }
+
+    // ---------- headless window tests ----------
+
+    use crate::backend::testing::{info, snapshot, temp_dir};
+
+    struct Rig {
+        app: ArgbfyApp,
+        ctx: egui::Context,
+        commands: Receiver<(u64, Command)>,
+        events: std::sync::mpsc::Sender<Event>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Self {
+            let dir = temp_dir(tag);
+            let ctx = egui::Context::default();
+            let (worker, commands) = Worker::detached();
+            let (events, rx) = std::sync::mpsc::channel();
+            let app = ArgbfyApp::build(&ctx, Paths::under(&dir), worker, rx, None);
+            Self {
+                app,
+                ctx,
+                commands,
+                events,
+                dir,
+            }
+        }
+
+        fn status(&self, seq: u64, devices: Vec<DeviceSnapshot>) {
+            let status = Status {
+                daemon: true,
+                devices,
+                luminosity: 70,
+                ..Status::default()
+            };
+            self.events.send(Event::Status { seq, status }).unwrap();
+        }
+
+        fn frame(&mut self) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1120.0, 2000.0),
+                )),
+                system_theme: Some(egui::Theme::Light),
+                ..Default::default()
+            };
+            self.ctx.clone().run(input, |ctx| self.app.frame(ctx))
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn texts(out: &egui::FullOutput) -> String {
+        fn walk(shape: &egui::Shape, all: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    all.push_str(t.galley.text());
+                    all.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, all)),
+                _ => {}
+            }
+        }
+        let mut all = String::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut all));
+        all
+    }
+
+    #[test]
+    fn light_system_theme_keeps_the_dark_colors() {
+        let mut rig = Rig::new("theme");
+        rig.frame();
+        rig.frame();
+        let style = rig.ctx.style();
+        assert!(style.visuals.dark_mode);
+        assert_eq!(
+            style.visuals.panel_fill,
+            Color32::from_rgb(0x0e, 0x10, 0x18)
+        );
+    }
+
+    #[test]
+    fn reordered_devices_keep_their_zone_edits() {
+        let mut rig = Rig::new("reorder");
+        rig.app.tab = Tab::Devices;
+        let keyboard = info("K", "/dev/hidraw1");
+        let board = info("B", "/dev/hidraw2");
+        rig.status(
+            0,
+            vec![
+                snapshot(0, keyboard.clone(), &[1]),
+                snapshot(1, board.clone(), &[1, 60, 60, 60]),
+            ],
+        );
+        rig.frame();
+        assert_eq!(rig.app.zone_edits, vec![vec![1], vec![1, 60, 60, 60]]);
+        rig.app.zone_edits[1][1] = 90;
+        rig.status(
+            0,
+            vec![
+                snapshot(0, keyboard.clone(), &[1]),
+                snapshot(1, board.clone(), &[1, 60, 60, 60]),
+            ],
+        );
+        rig.frame();
+        assert_eq!(rig.app.zone_edits[1][1], 90, "an equal list keeps the edit");
+        rig.status(
+            0,
+            vec![
+                snapshot(0, board, &[1, 60, 60, 60]),
+                snapshot(1, keyboard, &[1]),
+            ],
+        );
+        rig.frame();
+        assert_eq!(rig.app.zone_edits, vec![vec![1, 90, 60, 60], vec![1]]);
+        // A missing entry hides the editor.
+        rig.app.zone_edits.clear();
+        rig.frame();
+    }
+
+    #[test]
+    fn apply_of_one_zone_keeps_the_edits_of_the_other_zones() {
+        let mut rig = Rig::new("zone-edits");
+        rig.app.tab = Tab::Devices;
+        let board = info("B", "/dev/hidraw2");
+        rig.status(0, vec![snapshot(0, board.clone(), &[60, 60, 60])]);
+        rig.frame();
+        rig.app.zone_edits[0] = vec![90, 30, 60];
+        // The daemon applied the first zone. Another client changed the last zone.
+        rig.status(0, vec![snapshot(0, board, &[90, 60, 45])]);
+        rig.frame();
+        assert_eq!(rig.app.zone_edits, vec![vec![90, 30, 45]]);
+    }
+
+    #[test]
+    fn target_follows_its_controller_and_resets_when_it_is_absent() {
+        let mut rig = Rig::new("target");
+        let a = info("A", "/dev/hidraw1");
+        let b = info("B", "/dev/hidraw2");
+        rig.status(
+            0,
+            vec![
+                snapshot(0, a.clone(), &[1]),
+                snapshot(1, b.clone(), &[1, 2]),
+            ],
+        );
+        rig.frame();
+        rig.app.target = Target::Zone(1, 1);
+        rig.status(0, vec![snapshot(0, b, &[1, 2])]);
+        rig.frame();
+        assert_eq!(rig.app.target, Target::Zone(0, 1));
+
+        rig.status(0, vec![snapshot(0, a, &[1])]);
+        rig.app.poll_events();
+        assert_eq!(rig.app.target, Target::All);
+        assert!(rig.app.message.as_ref().unwrap().1);
+        rig.app.send_to_target(Command::Reload);
+        assert!(rig.commands.try_recv().is_err(), "no command on this frame");
+        rig.frame();
+        rig.app.send_to_target(Command::Reload);
+        assert!(rig.commands.try_iter().any(|(_, c)| c == Command::Reload));
+    }
+
+    #[test]
+    fn older_status_does_not_move_the_luminosity_back() {
+        let mut rig = Rig::new("lum-seq");
+        rig.status(0, Vec::new());
+        rig.frame();
+        assert_eq!(rig.app.luminosity, 70);
+        rig.app.luminosity = 20;
+        rig.app.send(Command::Reload);
+        let seq = rig.app.last_command;
+        assert!(rig.app.working());
+        rig.status(seq - 1, Vec::new());
+        rig.frame();
+        assert_eq!(rig.app.luminosity, 20);
+        rig.status(seq, Vec::new());
+        rig.frame();
+        assert_eq!(rig.app.luminosity, 70);
+        assert!(!rig.app.working());
+    }
+
+    #[test]
+    fn save_rejects_builtin_names_and_asks_before_it_replaces() {
+        let mut rig = Rig::new("save");
+        let dir = rig.app.paths.profiles.clone();
+        rig.app.save_profile(custom("dark zero", "x"));
+        assert!(rig.app.message.as_ref().unwrap().1);
+        rig.app.save_profile(custom("a/b", "x"));
+        assert!(!dir.exists());
+
+        rig.app.save_profile(custom("My-Grad", "first"));
+        assert!(rig.app.pending_save.is_none());
+        rig.app.save_profile(custom(" my-grad ", "second"));
+        let read = || {
+            argbfy_core::profile::find_profile_in(&dir, "my-grad")
+                .unwrap()
+                .description
+        };
+        assert_eq!(read(), "first");
+        rig.frame();
+        let out = rig.frame();
+        assert!(texts(&out).contains("Replace profile 'My-Grad'?"));
+        let pending = rig.app.pending_save.take().unwrap();
+        rig.app.write_profile(&pending);
+        assert_eq!(read(), "second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn startup_profile_shows_none_and_goes_only_to_the_config() {
+        let mut rig = Rig::new("startup");
+        rig.app.tab = Tab::Settings;
+        assert!(texts(&rig.frame()).contains("None (keep the controller effect)"));
+        #[cfg(target_os = "linux")]
+        std::fs::write(
+            &rig.app.paths.user_unit,
+            "ExecStart=/b/argbfy daemon --profile \"Dark Zero\"\n",
+        )
+        .unwrap();
+        let name = "My \"best\" one".to_string();
+        rig.app.set_startup_profile(Some(name.clone()));
+        let saved = || AppConfig::load_from(&rig.dir.join("config.toml")).startup_profile;
+        assert_eq!(saved(), Some(name));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            std::fs::read_to_string(&rig.app.paths.user_unit).unwrap(),
+            "ExecStart=/b/argbfy daemon\n"
+        );
+        rig.app.set_startup_profile(None);
+        let saved = AppConfig::load_from(&rig.dir.join("config.toml")).startup_profile;
+        assert_eq!(saved, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn devices_tab_explains_locked_devices_and_a_missing_daemon() {
+        let mut rig = Rig::new("help");
+        rig.app.tab = Tab::Devices;
+        let status = Status {
+            inaccessible: vec!["hid:/dev/hidraw4".into()],
+            ..Status::default()
+        };
+        rig.events.send(Event::Status { seq: 0, status }).unwrap();
+        rig.frame();
+        // Wait for the helper thread that reads the system state.
+        let end = Instant::now() + Duration::from_secs(10);
+        while rig.app.system_at.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            rig.frame();
+        }
+        let shown = texts(&rig.frame());
+        assert!(shown.contains("/dev/hidraw4"));
+        assert!(shown.contains("sudo udevadm control --reload-rules"));
+        assert!(shown.contains("systemctl --user enable --now argbfy.service"));
+    }
+
+    #[test]
+    fn screen_readers_get_swatch_and_profile_names() {
+        let mut rig = Rig::new("a11y");
+        rig.ctx.enable_accesskit();
+        let labels = |out: egui::FullOutput| -> Vec<String> {
+            let update = out.platform_output.accesskit_update.unwrap();
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(String::from))
+                .collect()
+        };
+        rig.frame();
+        let shown = labels(rig.frame());
+        assert!(shown.iter().any(|l| l == "White #FFFFFF"), "{shown:?}");
+        rig.app.tab = Tab::Profiles;
+        rig.frame();
+        let shown = labels(rig.frame());
+        assert!(shown.iter().any(|l| l == "Apply Dark Zero"), "{shown:?}");
+    }
+
+    #[test]
+    fn raise_asks_the_shell_for_attention() {
+        let mut rig = Rig::new("raise");
+        let (tx, rx) = std::sync::mpsc::channel();
+        rig.app.raise_rx = Some(rx);
+        tx.send(WindowCommand::Raise).unwrap();
+        let out = rig.frame();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational
+            ))
+        );
     }
 }

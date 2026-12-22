@@ -25,7 +25,6 @@ impl NanoleafDriver {
         ep: &NanoleafEndpoint,
         transport: Arc<dyn HttpTransport>,
     ) -> Box<dyn RgbController> {
-        let led_count = ep.led_count.max(1);
         let name = if ep.name.is_empty() {
             format!("Nanoleaf ({})", ep.host)
         } else {
@@ -43,21 +42,24 @@ impl NanoleafDriver {
                 vendor: "Nanoleaf".into(),
                 description: format!("Nanoleaf OpenAPI at {}:{}", ep.host, ep.port),
                 serial: format!("nanoleaf-{}:{}", ep.host, ep.port),
-                location: format!("http://{}:{}/api/v1/{}", ep.host, ep.port, ep.auth_token),
+                // Do not add the token: the CLI, the GUI, and the SDK server show this.
+                location: format!("http://{}:{}", ep.host, ep.port),
                 vendor_id: 0,
                 product_id: 0,
                 device_type: DeviceType::Network,
             },
+            // The /state request sets one color for all panels, so the driver has one
+            // LED. It ignores ep.led_count, which old config files can contain.
             zones: vec![Zone {
                 name: "Panels".into(),
-                zone_type: ZoneType::Linear,
-                leds_count: led_count,
+                zone_type: ZoneType::Single,
+                leds_count: 1,
                 leds_min: 1,
-                leds_max: 500,
+                leds_max: 1,
             }],
             modes: vec![Mode::direct(0)],
             active_mode: 0,
-            leds: vec![Rgb::BLACK; led_count],
+            leds: vec![Rgb::BLACK],
         })
     }
 }
@@ -134,10 +136,8 @@ impl RgbController for NanoleafController {
         if zone_idx != 0 {
             return Err(ControllerError::InvalidZone(zone_idx, 1));
         }
-        for (dst, &src) in self.leds.iter_mut().zip(colors.iter()) {
-            *dst = src;
-        }
-        let c = self.leds.first().copied().unwrap_or(Rgb::BLACK);
+        let c = colors.first().copied().unwrap_or(Rgb::BLACK);
+        self.leds[0] = c;
         self.send_color(c)
     }
 
@@ -191,6 +191,10 @@ mod tests {
             name: "Wall Shapes".into(),
         };
         let mut ctrl = NanoleafDriver::connect(&ep, mock.clone());
+        // One color goes to all panels, so the driver ignores led_count.
+        assert_eq!(ctrl.total_leds(), 1);
+        assert_eq!(ctrl.zones()[0].zone_type, ZoneType::Single);
+        assert!(!ctrl.zones()[0].is_resizable());
         ctrl.set_all_leds(&[Rgb::new(0, 255, 0)]).unwrap();
         let reqs = mock.recorded_requests();
         assert_eq!(reqs.len(), 1);
@@ -207,5 +211,31 @@ mod tests {
             .unwrap()
             .to_string()
             .contains(r#""sat":{"value":100}"#));
+    }
+
+    #[test]
+    fn nanoleaf_secret_is_not_in_snapshot_or_error_text() {
+        // Port 1 on the loopback address refuses the connection.
+        let ep = NanoleafEndpoint {
+            host: "127.0.0.1".into(),
+            port: 1,
+            auth_token: "SECRETKEY".into(),
+            led_count: 9,
+            name: String::new(),
+        };
+        let http = Arc::new(crate::transport::UreqHttpTransport::new());
+        let mut ctrl = NanoleafDriver::connect(&ep, http);
+        assert_eq!(ctrl.info().location, "http://127.0.0.1:1");
+        assert_eq!(ctrl.info().config_key(), "0000:0000:nanoleaf-127.0.0.1:1");
+        let json = serde_json::to_string(&ctrl.snapshot(0)).unwrap();
+        assert!(!json.contains("SECRETKEY"), "{json}");
+        let sdk = crate::openrgb_sdk::encode_controller_data(ctrl.as_ref());
+        assert!(!String::from_utf8_lossy(&sdk).contains("SECRETKEY"));
+        let err = ctrl
+            .set_zone_leds(0, &[Rgb::new(1, 2, 3)])
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRETKEY"), "{err}");
+        assert!(err.contains("PUT http://127.0.0.1:1:"), "{err}");
     }
 }

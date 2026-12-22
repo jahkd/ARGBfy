@@ -1,361 +1,51 @@
-//! Thermaltake Riing / Quad / Trio / Floe (0x264A) and EVGA USB (0x3842) HID driver.
+//! Thermaltake Riing (264A:1FA5 to 264A:1FB5) USB HID fan controller driver.
+//!
+//! Reference: OpenRGB `Controllers/ThermaltakeRiingController/ThermaltakeRiingController/`
+//! (https://gitlab.com/CalcProgrammer1/OpenRGB).
+//!
+//! The Riing Quad and Riing Trio controllers use other packets and need a
+//! keepalive. EVGA mice and keyboards use other protocols. This driver does not
+//! claim them.
 
 use crate::color::Rgb;
-use crate::controller::{
-    ControllerError, DeviceInfo, DeviceType, Mode, Result, RgbController, Zone, ZoneType,
+use crate::controller::{DeviceInfo, DeviceType, Mode, Result, RgbController, Zone};
+use crate::drivers::hid_common::{
+    check_zone, device_info, drain_input, fill, find_supported, mode_at, not_identified, resize,
+    usb, zone, DEFAULT_EFFECT_COLOR,
 };
 use crate::drivers::{DriverDescriptor, HidDriverPlugin, SupportedDevice};
 use crate::transport::{HidDeviceHandle, HidDeviceInfo, HidTransport};
 
+const THERMALTAKE_VID: u16 = 0x264A;
+const PACKET_LEN: usize = 65;
+const PORT_COUNT: usize = 5;
+const MAX_LEDS_PER_PORT: usize = 20;
+const REPLY_TIMEOUT_MS: i32 = 100;
+const MODE_PER_LED: u8 = 0x18;
+const SPEED_NORMAL: u8 = 0x02;
+
+const fn riing(model: &'static str, product_id: u16) -> SupportedDevice {
+    usb("Thermaltake", model, THERMALTAKE_VID, product_id)
+}
+
 const SUPPORTED: &[SupportedDevice] = &[
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FA5)",
-        vendor_id: 0x264A,
-        product_id: 0x1FA5,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FA6)",
-        vendor_id: 0x264A,
-        product_id: 0x1FA6,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FA7)",
-        vendor_id: 0x264A,
-        product_id: 0x1FA7,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FA8)",
-        vendor_id: 0x264A,
-        product_id: 0x1FA8,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FA9)",
-        vendor_id: 0x264A,
-        product_id: 0x1FA9,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FAA)",
-        vendor_id: 0x264A,
-        product_id: 0x1FAA,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FAB)",
-        vendor_id: 0x264A,
-        product_id: 0x1FAB,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FAC)",
-        vendor_id: 0x264A,
-        product_id: 0x1FAC,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FAD)",
-        vendor_id: 0x264A,
-        product_id: 0x1FAD,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FAE)",
-        vendor_id: 0x264A,
-        product_id: 0x1FAE,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FAF)",
-        vendor_id: 0x264A,
-        product_id: 0x1FAF,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FB0)",
-        vendor_id: 0x264A,
-        product_id: 0x1FB0,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FB1)",
-        vendor_id: 0x264A,
-        product_id: 0x1FB1,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FB2)",
-        vendor_id: 0x264A,
-        product_id: 0x1FB2,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FB3)",
-        vendor_id: 0x264A,
-        product_id: 0x1FB3,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FB4)",
-        vendor_id: 0x264A,
-        product_id: 0x1FB4,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing (PID 0x1FB5)",
-        vendor_id: 0x264A,
-        product_id: 0x1FB5,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2260)",
-        vendor_id: 0x264A,
-        product_id: 0x2260,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2261)",
-        vendor_id: 0x264A,
-        product_id: 0x2261,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2262)",
-        vendor_id: 0x264A,
-        product_id: 0x2262,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2263)",
-        vendor_id: 0x264A,
-        product_id: 0x2263,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2264)",
-        vendor_id: 0x264A,
-        product_id: 0x2264,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2265)",
-        vendor_id: 0x264A,
-        product_id: 0x2265,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2266)",
-        vendor_id: 0x264A,
-        product_id: 0x2266,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2267)",
-        vendor_id: 0x264A,
-        product_id: 0x2267,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2268)",
-        vendor_id: 0x264A,
-        product_id: 0x2268,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2269)",
-        vendor_id: 0x264A,
-        product_id: 0x2269,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x226A)",
-        vendor_id: 0x264A,
-        product_id: 0x226A,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x226B)",
-        vendor_id: 0x264A,
-        product_id: 0x226B,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x226C)",
-        vendor_id: 0x264A,
-        product_id: 0x226C,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x226D)",
-        vendor_id: 0x264A,
-        product_id: 0x226D,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x226E)",
-        vendor_id: 0x264A,
-        product_id: 0x226E,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x226F)",
-        vendor_id: 0x264A,
-        product_id: 0x226F,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x2270)",
-        vendor_id: 0x264A,
-        product_id: 0x2270,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Quad (PID 0x232B)",
-        vendor_id: 0x264A,
-        product_id: 0x232B,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2135)",
-        vendor_id: 0x264A,
-        product_id: 0x2135,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2136)",
-        vendor_id: 0x264A,
-        product_id: 0x2136,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2137)",
-        vendor_id: 0x264A,
-        product_id: 0x2137,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2138)",
-        vendor_id: 0x264A,
-        product_id: 0x2138,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2139)",
-        vendor_id: 0x264A,
-        product_id: 0x2139,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x213A)",
-        vendor_id: 0x264A,
-        product_id: 0x213A,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x213B)",
-        vendor_id: 0x264A,
-        product_id: 0x213B,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x213C)",
-        vendor_id: 0x264A,
-        product_id: 0x213C,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x213D)",
-        vendor_id: 0x264A,
-        product_id: 0x213D,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x213E)",
-        vendor_id: 0x264A,
-        product_id: 0x213E,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x213F)",
-        vendor_id: 0x264A,
-        product_id: 0x213F,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2141)",
-        vendor_id: 0x264A,
-        product_id: 0x2141,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2142)",
-        vendor_id: 0x264A,
-        product_id: 0x2142,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2143)",
-        vendor_id: 0x264A,
-        product_id: 0x2143,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2144)",
-        vendor_id: 0x264A,
-        product_id: 0x2144,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "Thermaltake Riing Trio (PID 0x2145)",
-        vendor_id: 0x264A,
-        product_id: 0x2145,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA Z15 Keyboard",
-        vendor_id: 0x3842,
-        product_id: 0x260E,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA Z15 Keyboard",
-        vendor_id: 0x3842,
-        product_id: 0x2608,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA Z20 Keyboard",
-        vendor_id: 0x3842,
-        product_id: 0x260A,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA Z20 Keyboard",
-        vendor_id: 0x3842,
-        product_id: 0x2610,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA X20 Gaming Mouse",
-        vendor_id: 0x3842,
-        product_id: 0x2420,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA X20 USB Receiver",
-        vendor_id: 0x3842,
-        product_id: 0x2402,
-    },
-    SupportedDevice {
-        vendor: "Thermaltake / EVGA",
-        model: "EVGA X12 Gaming Mouse",
-        vendor_id: 0x3842,
-        product_id: 0x2422,
-    },
+    riing("Riing (PID 0x1FA5)", 0x1FA5),
+    riing("Riing (PID 0x1FA6)", 0x1FA6),
+    riing("Riing (PID 0x1FA7)", 0x1FA7),
+    riing("Riing (PID 0x1FA8)", 0x1FA8),
+    riing("Riing (PID 0x1FA9)", 0x1FA9),
+    riing("Riing (PID 0x1FAA)", 0x1FAA),
+    riing("Riing (PID 0x1FAB)", 0x1FAB),
+    riing("Riing (PID 0x1FAC)", 0x1FAC),
+    riing("Riing (PID 0x1FAD)", 0x1FAD),
+    riing("Riing (PID 0x1FAE)", 0x1FAE),
+    riing("Riing (PID 0x1FAF)", 0x1FAF),
+    riing("Riing (PID 0x1FB0)", 0x1FB0),
+    riing("Riing (PID 0x1FB1)", 0x1FB1),
+    riing("Riing (PID 0x1FB2)", 0x1FB2),
+    riing("Riing (PID 0x1FB3)", 0x1FB3),
+    riing("Riing (PID 0x1FB4)", 0x1FB4),
+    riing("Riing (PID 0x1FB5)", 0x1FB5),
 ];
 
 pub struct ThermaltakeEvgaDriver;
@@ -363,17 +53,15 @@ pub struct ThermaltakeEvgaDriver;
 impl HidDriverPlugin for ThermaltakeEvgaDriver {
     fn descriptor(&self) -> DriverDescriptor {
         DriverDescriptor {
-            id: "thermaltake-evga",
-            vendor: "Thermaltake / EVGA",
-            protocol: "Thermaltake Riing & EVGA USB HID",
+            id: "thermaltake-riing",
+            vendor: "Thermaltake",
+            protocol: "Thermaltake Riing 65-byte GRB HID reports (0x32 0x52)",
             devices: SUPPORTED.to_vec(),
         }
     }
 
     fn matches(&self, dev: &HidDeviceInfo) -> bool {
-        SUPPORTED
-            .iter()
-            .any(|s| s.vendor_id == dev.vendor_id && s.product_id == dev.product_id)
+        find_supported(SUPPORTED, dev).is_some()
     }
 
     fn open(
@@ -382,98 +70,79 @@ impl HidDriverPlugin for ThermaltakeEvgaDriver {
         transport: &dyn HidTransport,
     ) -> Result<Box<dyn RgbController>> {
         let handle = transport.open_path(&dev.path)?;
-        let model = SUPPORTED
-            .iter()
-            .find(|s| s.vendor_id == dev.vendor_id && s.product_id == dev.product_id)
-            .map(|s| s.model.to_string())
-            .unwrap_or_else(|| dev.product.clone());
-        let is_evga = dev.vendor_id == 0x3842;
-        let led_count = if is_evga { 1 } else { 12 };
-        Ok(Box::new(ThermaltakeEvgaController {
-            handle,
-            info: DeviceInfo {
-                driver: "thermaltake-evga".into(),
-                vendor: if is_evga {
-                    "EVGA".into()
-                } else {
-                    "Thermaltake".into()
-                },
-                name: model,
-                description: if is_evga {
-                    "EVGA USB HID RGB controller".into()
-                } else {
-                    "Thermaltake Riing USB HID controller".into()
-                },
-                device_type: if is_evga {
-                    DeviceType::Peripheral
-                } else {
-                    DeviceType::FanHub
-                },
-                vendor_id: dev.vendor_id,
-                product_id: dev.product_id,
-                firmware: String::new(),
-                serial: dev.serial_number.clone(),
-                location: dev.path.clone(),
-            },
-            zones: vec![Zone {
-                name: if is_evga {
-                    "Primary".into()
-                } else {
-                    "Channel 1".into()
-                },
-                zone_type: if is_evga {
-                    ZoneType::Single
-                } else {
-                    ZoneType::Linear
-                },
-                leds_count: led_count,
-                leds_min: 1,
-                leds_max: 20,
-            }],
-            modes: vec![Mode::direct(0x18)],
-            active_mode: 0,
-            leds: vec![Rgb::BLACK; led_count],
-        }))
+        Ok(Box::new(ThermaltakeRiingController::new(dev, handle)?))
     }
 }
 
-pub struct ThermaltakeEvgaController {
+pub struct ThermaltakeRiingController {
     handle: Box<dyn HidDeviceHandle>,
     info: DeviceInfo,
     zones: Vec<Zone>,
     modes: Vec<Mode>,
     active_mode: usize,
-    leds: Vec<Rgb>,
 }
 
-impl ThermaltakeEvgaController {
-    fn flush(&mut self) -> Result<()> {
-        let mut pkt = [0u8; 65];
-        if self.info.vendor_id == 0x3842 {
-            let c = self.leds.first().copied().unwrap_or(Rgb::BLACK);
-            pkt[1] = 0x05;
-            pkt[2] = 0x01;
-            pkt[3] = c.r;
-            pkt[4] = c.g;
-            pkt[5] = c.b;
-        } else {
-            pkt[1] = 0x32;
-            pkt[2] = 0x52;
-            pkt[3] = 0x01;
-            pkt[4] = 0x18;
-            for (i, c) in self.leds.iter().take(20).enumerate() {
-                let off = 5 + i * 3;
-                pkt[off] = c.g;
-                pkt[off + 1] = c.r;
-                pkt[off + 2] = c.b;
-            }
+impl ThermaltakeRiingController {
+    /// Sends the init packet. Fails when the controller does not reply.
+    pub fn new(dev: &HidDeviceInfo, mut handle: Box<dyn HidDeviceHandle>) -> Result<Self> {
+        drain_input(handle.as_mut());
+        let mut init = [0u8; PACKET_LEN];
+        init[1] = 0xFE;
+        init[2] = 0x33;
+        handle.write(&init)?;
+        let mut reply = [0u8; PACKET_LEN];
+        if handle.read_timeout(&mut reply, REPLY_TIMEOUT_MS)? == 0 {
+            return Err(not_identified(
+                "Thermaltake Riing",
+                "no reply to the init packet",
+            ));
+        }
+
+        let model = find_supported(SUPPORTED, dev).map_or("Riing", |d| d.model);
+        Ok(Self {
+            handle,
+            info: device_info(
+                dev,
+                "thermaltake-riing",
+                "Thermaltake",
+                format!("Thermaltake {model}"),
+                "Thermaltake Riing USB fan controller",
+                DeviceType::FanHub,
+                String::new(),
+            ),
+            zones: (1..=PORT_COUNT)
+                .map(|port| zone(format!("Fan Port {port}"), 12, 0, MAX_LEDS_PER_PORT))
+                .collect(),
+            modes: vec![
+                Mode::direct(u16::from(MODE_PER_LED)),
+                Mode::hardware_effect("Flow", 0x00, false),
+                Mode::hardware_effect("Spectrum", 0x04, false),
+                Mode::hardware_effect("Ripple", 0x08, true),
+                Mode::hardware_effect("Blink", 0x0C, true),
+                Mode::hardware_effect("Pulse", 0x10, true),
+                Mode::hardware_effect("Wave", 0x14, true),
+            ],
+            active_mode: 0,
+        })
+    }
+
+    fn send_port(&mut self, zone_idx: usize, mode: u8, colors: &[Rgb]) -> Result<()> {
+        let mut pkt = [0u8; PACKET_LEN];
+        pkt[1] = 0x32;
+        pkt[2] = 0x52;
+        pkt[3] = zone_idx as u8 + 1;
+        pkt[4] = mode;
+        for (dst, c) in pkt[5..].as_chunks_mut::<3>().0.iter_mut().zip(colors) {
+            dst.copy_from_slice(&[c.g, c.r, c.b]);
         }
         self.handle.write(&pkt)?;
+        let mut reply = [0u8; PACKET_LEN];
+        self.handle.read_timeout(&mut reply, REPLY_TIMEOUT_MS)?;
         Ok(())
     }
 }
 
-impl RgbController for ThermaltakeEvgaController {
+impl RgbController for ThermaltakeRiingController {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -488,22 +157,7 @@ impl RgbController for ThermaltakeEvgaController {
     }
 
     fn resize_zone(&mut self, zone_idx: usize, new_size: usize) -> Result<()> {
-        let zones_len = self.zones.len();
-        let zone = self
-            .zones
-            .get_mut(zone_idx)
-            .ok_or(ControllerError::InvalidZone(zone_idx, zones_len))?;
-        if !(zone.leds_min..=zone.leds_max).contains(&new_size) {
-            return Err(ControllerError::InvalidZoneSize {
-                zone: zone.name.clone(),
-                size: new_size,
-                min: zone.leds_min,
-                max: zone.leds_max,
-            });
-        }
-        zone.leds_count = new_size;
-        self.leds.resize(new_size, Rgb::BLACK);
-        Ok(())
+        resize(&mut self.zones, zone_idx, new_size)
     }
 
     fn set_mode(
@@ -512,60 +166,114 @@ impl RgbController for ThermaltakeEvgaController {
         color: Option<Rgb>,
         _brightness_pct: Option<u8>,
     ) -> Result<()> {
-        if mode_idx >= self.modes.len() {
-            return Err(ControllerError::UnsupportedMode(
-                mode_idx.to_string(),
-                self.info.name.clone(),
-            ));
+        let mode = mode_at(&self.modes, mode_idx, &self.info.name)?;
+        if mode.capabilities.per_led {
+            self.active_mode = mode_idx;
+            return color.map_or(Ok(()), |c| fill(self, c));
+        }
+        let color = color.unwrap_or(DEFAULT_EFFECT_COLOR);
+        for zone_idx in 0..self.zones.len() {
+            let count = self.zones[zone_idx].leds_count;
+            if count > 0 {
+                let value = mode.value as u8 + SPEED_NORMAL;
+                self.send_port(zone_idx, value, &vec![color; count])?;
+            }
         }
         self.active_mode = mode_idx;
-        if let Some(c) = color {
-            self.leds.fill(c);
-            self.flush()?;
-        }
         Ok(())
     }
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
-        if zone_idx != 0 {
-            return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
+        check_zone(&self.zones, zone_idx)?;
+        if colors.is_empty() {
+            return Ok(());
         }
-        for (dst, &src) in self.leds.iter_mut().zip(colors.iter()) {
-            *dst = src;
-        }
-        self.flush()
+        self.send_port(zone_idx, MODE_PER_LED, colors)?;
+        self.active_mode = 0;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    // Golden packets: OpenRGB ThermaltakeRiingController.cpp, SendInit and SendRGB.
     use super::*;
-    use crate::transport::{MockHidHandle, MockHidTransport};
-    #[test]
-    fn thermaltake_writes_grb_packet() {
-        let mut tr = MockHidTransport::new();
+    use crate::drivers::hid_common::{packet, test_device};
+    use crate::transport::MockHidHandle;
+
+    fn open() -> (ThermaltakeRiingController, MockHidHandle) {
         let handle = MockHidHandle::new();
-        tr.add_device(
-            HidDeviceInfo {
-                path: "/dev/hidraw16".into(),
-                vendor_id: 0x264A,
-                product_id: SUPPORTED[0].product_id,
-                serial_number: "TT1".into(),
-                manufacturer: "Thermaltake".into(),
-                product: SUPPORTED[0].model.into(),
-                interface_number: 0,
-                usage_page: 0xFF00,
-                usage: 0x0001,
-            },
-            handle.clone(),
+        handle.push_read_response(vec![0xFC; 64]);
+        let dev = test_device(THERMALTAKE_VID, 0x1FA5, 0, 0, 0);
+        let ctrl = ThermaltakeRiingController::new(&dev, Box::new(handle.clone())).unwrap();
+        (ctrl, handle)
+    }
+
+    #[test]
+    fn init_packet_is_sent_and_a_reply_is_required() {
+        let (ctrl, handle) = open();
+        assert_eq!(ctrl.zones().len(), 5);
+        assert_eq!(
+            handle.recorded_writes(),
+            vec![packet(65, &[(1, &[0xFE, 0x33])])]
         );
-        let devs = tr.enumerate().unwrap();
-        let mut ctrl = ThermaltakeEvgaDriver.open(&devs[0], &tr).unwrap();
-        ctrl.set_all_leds(&[Rgb::new(0x10, 0x20, 0x30); 12])
+        let dev = test_device(THERMALTAKE_VID, 0x1FA5, 0, 0, 0);
+        let silent = MockHidHandle::new();
+        assert!(ThermaltakeRiingController::new(&dev, Box::new(silent.clone())).is_err());
+        assert_eq!(silent.recorded_writes().len(), 1);
+    }
+
+    #[test]
+    fn direct_uses_the_port_number_and_grb_order() {
+        let (mut ctrl, handle) = open();
+        ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3)]).unwrap();
+        ctrl.set_zone_leds(4, &[Rgb::new(0x10, 0x20, 0x30), Rgb::new(4, 5, 6)])
             .unwrap();
         assert_eq!(
-            &handle.recorded_writes()[0][1..8],
-            &[0x32, 0x52, 0x01, 0x18, 0x20, 0x10, 0x30]
+            handle.recorded_writes()[1..],
+            [
+                packet(65, &[(1, &[0x32, 0x52, 0x01, 0x18, 2, 1, 3])]),
+                packet(
+                    65,
+                    &[(1, &[0x32, 0x52, 0x05, 0x18, 0x20, 0x10, 0x30, 5, 4, 6])]
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn twenty_leds_fill_the_packet() {
+        let (mut ctrl, handle) = open();
+        ctrl.resize_zone(0, 20).unwrap();
+        ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3); 25]).unwrap();
+        let pkt = &handle.recorded_writes()[1];
+        assert_eq!(pkt[5..], [2, 1, 3].repeat(20));
+        assert!(ctrl.resize_zone(0, 21).is_err());
+    }
+
+    #[test]
+    fn effects_add_the_speed_to_the_mode_on_all_ports() {
+        let (mut ctrl, handle) = open();
+        let pulse = ctrl.find_mode("Pulse").unwrap();
+        ctrl.set_mode(pulse, Some(Rgb::new(1, 2, 3)), Some(100))
+            .unwrap();
+        let writes = handle.recorded_writes();
+        assert_eq!(writes.len(), 6);
+        for (i, pkt) in writes[1..].iter().enumerate() {
+            assert_eq!(pkt[1..8], [0x32, 0x52, i as u8 + 1, 0x12, 2, 1, 3]);
+        }
+    }
+
+    #[test]
+    fn only_riing_ids_match() {
+        for (vid, pid, want) in [
+            (0x264A, 0x1FB5, true),
+            (0x264A, 0x2260, false),
+            (0x264A, 0x2135, false),
+            (0x3842, 0x2608, false),
+        ] {
+            let dev = test_device(vid, pid, 0, 0, 0);
+            assert_eq!(ThermaltakeEvgaDriver.matches(&dev), want, "{pid:04X}");
+        }
     }
 }

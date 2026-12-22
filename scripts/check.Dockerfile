@@ -13,5 +13,5 @@ ENV CARGO_TARGET_DIR=/target \
     CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
     CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
 WORKDIR /src
-# The source mount is read-only. Copy it, because Cargo can update Cargo.lock.
-ENTRYPOINT ["sh", "-ec", "mkdir /work && tar -C /src --exclude=./target --exclude=./dist --exclude=./.git -cf - . | tar -C /work -xf - && cd /work && if [ \"$0\" = armv7-unknown-linux-gnueabihf ]; then export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig PKG_CONFIG_SYSROOT_DIR=/; fi && cargo clippy --workspace --all-targets --target \"$0\" -- -D warnings"]
+# The source mount is read-only. Build from a copy of it.
+ENTRYPOINT ["sh", "-ec", "mkdir /work && tar -C /src --exclude=./target --exclude=./dist --exclude=./.git -cf - . | tar -C /work -xf - && cd /work && if [ \"$0\" = armv7-unknown-linux-gnueabihf ]; then export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig PKG_CONFIG_SYSROOT_DIR=/; fi && cargo clippy --locked --workspace --all-targets --target \"$0\" -- -D warnings"]

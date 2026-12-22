@@ -38,6 +38,11 @@ struct WledLedsInfo {
     count: usize,
 }
 
+/// Most colors in one request. WLED has a limited JSON buffer.
+const WLED_LEDS_PER_REQUEST: usize = 256;
+/// Upper limit for the LED count that a WLED host reports.
+const WLED_MAX_LEDS: usize = 16_384;
+
 pub struct WledController {
     base_url: String,
     transport: Arc<dyn HttpTransport>,
@@ -63,7 +68,10 @@ impl WledController {
         let parsed: WledInfoResponse = serde_json::from_str(&resp.body)
             .map_err(|e| ControllerError::Network(format!("invalid WLED JSON: {e}")))?;
 
-        let led_count = parsed.leds.count.max(1);
+        // The configured URL can contain a user name and a password.
+        let public_url = public_url(&base_url);
+
+        let led_count = parsed.leds.count.clamp(1, WLED_MAX_LEDS);
         let mut direct = Mode::direct(0);
         direct.capabilities = ModeCapabilities {
             per_led: true,
@@ -74,23 +82,23 @@ impl WledController {
         direct.brightness = 255;
 
         Ok(Self {
-            base_url: base_url.clone(),
+            base_url,
             transport,
             info: DeviceInfo {
                 driver: "wled-http".to_string(),
                 vendor: "WLED".to_string(),
                 name: if parsed.name.is_empty() {
-                    format!("WLED ({base_url})")
+                    format!("WLED ({public_url})")
                 } else {
                     parsed.name
                 },
-                description: format!("WLED network controller at {base_url}"),
+                description: format!("WLED network controller at {public_url}"),
                 device_type: DeviceType::Network,
                 vendor_id: 0,
                 product_id: 0,
                 firmware: parsed.ver,
                 serial: parsed.mac,
-                location: base_url,
+                location: public_url,
             },
             zones: vec![Zone {
                 name: "Strip".to_string(),
@@ -123,6 +131,16 @@ pub fn normalize_base_url(raw: &str) -> String {
     } else {
         format!("http://{trimmed}")
     }
+}
+
+/// The base URL without the user name and the password. Use it in all shown text.
+pub(crate) fn public_url(raw: &str) -> String {
+    let url = normalize_base_url(raw);
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", &url));
+    let end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
 }
 
 impl RgbController for WledController {
@@ -184,7 +202,7 @@ impl RgbController for WledController {
         self.post_state(json!({
             "on": true,
             "bri": self.brightness,
-            "seg": [{ "id": 0, "fx": 0, "col": [[c.r, c.g, c.b]] }]
+            "seg": [{ "id": 0, "fx": 0, "frz": false, "col": [[c.r, c.g, c.b]] }]
         }))
     }
 
@@ -204,20 +222,29 @@ impl RgbController for WledController {
             return self.post_state(json!({
                 "on": true,
                 "bri": 255,
-                "seg": [{ "id": 0, "fx": 0, "col": [[c.r, c.g, c.b]] }]
+                "seg": [{ "id": 0, "fx": 0, "frz": false, "col": [[c.r, c.g, c.b]] }]
             }));
         }
 
-        let hex_list: Vec<String> = colors
-            .iter()
-            .take(256)
-            .map(|c| format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b))
-            .collect();
-        self.post_state(json!({
-            "on": true,
-            "bri": 255,
-            "seg": [{ "id": 0, "i": hex_list }]
-        }))
+        // The first request for individual LEDs freezes the segment and clears it.
+        // The later requests start at an index and keep the LEDs before it.
+        for (n, chunk) in colors.chunks(WLED_LEDS_PER_REQUEST).enumerate() {
+            let mut items: Vec<serde_json::Value> = Vec::with_capacity(chunk.len() + 1);
+            if n > 0 {
+                items.push(json!(n * WLED_LEDS_PER_REQUEST));
+            }
+            items.extend(
+                chunk
+                    .iter()
+                    .map(|c| json!(format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b))),
+            );
+            self.post_state(json!({
+                "on": true,
+                "bri": 255,
+                "seg": [{ "id": 0, "i": items }]
+            }))?;
+        }
+        Ok(())
     }
 }
 
@@ -260,5 +287,77 @@ mod tests {
         assert_eq!(reqs[1].body.as_ref().unwrap()["seg"][0]["i"][0], "FF0080");
         assert_eq!(reqs[1].body.as_ref().unwrap()["seg"][0]["i"][1], "00FF40");
         assert_eq!(reqs[2].body.as_ref().unwrap()["on"], false);
+    }
+
+    fn strip(count: usize) -> (WledController, Arc<MockHttpTransport>) {
+        let http = Arc::new(MockHttpTransport::new());
+        http.push_response(200, format!(r#"{{"leds":{{"count":{count}}}}}"#));
+        let ctrl = WledController::connect_with_transport("10.0.0.9", http.clone()).unwrap();
+        (ctrl, http)
+    }
+
+    #[test]
+    fn wled_solid_color_unfreezes_the_segment() {
+        let (mut ctrl, http) = strip(2);
+        ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)])
+            .unwrap();
+        ctrl.set_zone_leds(0, &[Rgb::new(9, 8, 7); 2]).unwrap();
+        ctrl.set_mode(1, Some(Rgb::new(9, 8, 7)), None).unwrap();
+        let reqs = http.recorded_requests();
+        assert_eq!(
+            reqs[1].body.as_ref().unwrap(),
+            &json!({"on":true,"bri":255,"seg":[{"id":0,"i":["010203","040506"]}]})
+        );
+        let solid = json!({"on":true,"bri":255,
+            "seg":[{"id":0,"fx":0,"frz":false,"col":[[9,8,7]]}]});
+        assert_eq!(reqs[2].body.as_ref().unwrap(), &solid);
+        assert_eq!(reqs[3].body.as_ref().unwrap(), &solid);
+    }
+
+    #[test]
+    fn wled_sends_all_leds_of_a_long_strip() {
+        let (mut ctrl, http) = strip(600);
+        let colors: Vec<Rgb> = (0..600)
+            .map(|i| Rgb::new((i >> 8) as u8, i as u8, 0))
+            .collect();
+        ctrl.set_zone_leds(0, &colors).unwrap();
+        let reqs = http.recorded_requests();
+        let lists: Vec<&Vec<serde_json::Value>> = reqs[1..]
+            .iter()
+            .map(|r| r.body.as_ref().unwrap()["seg"][0]["i"].as_array().unwrap())
+            .collect();
+        assert_eq!(lists.len(), 3);
+        assert_eq!(lists[0].len(), 256);
+        assert_eq!(lists[0][0], "000000");
+        assert_eq!(lists[1].len(), 257);
+        assert_eq!(lists[1][0], 256);
+        assert_eq!(lists[1][1], "010000");
+        assert_eq!(lists[2].len(), 89);
+        assert_eq!(lists[2][0], 512);
+        assert_eq!(lists[2][88], "025700");
+    }
+
+    #[test]
+    fn wled_limits_the_reported_led_count() {
+        let (ctrl, _) = strip(4_000_000_000);
+        assert_eq!(ctrl.zones()[0].leds_count, WLED_MAX_LEDS);
+        assert_eq!(ctrl.zones()[0].leds_max, WLED_MAX_LEDS);
+    }
+
+    #[test]
+    fn wled_password_is_not_in_the_snapshot() {
+        let http = Arc::new(MockHttpTransport::new());
+        http.push_response(200, "{}");
+        let ctrl =
+            WledController::connect_with_transport("http://u:SECRETPW@wled.lan/x", http.clone())
+                .unwrap();
+        assert_eq!(ctrl.info().location, "http://wled.lan/x");
+        assert!(!serde_json::to_string(&ctrl.snapshot(0))
+            .unwrap()
+            .contains("SECRETPW"));
+        assert_eq!(
+            http.recorded_requests()[0].url,
+            "http://u:SECRETPW@wled.lan/x/json/info"
+        );
     }
 }

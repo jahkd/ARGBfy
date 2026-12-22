@@ -1,7 +1,8 @@
 //! Single-instance helpers for the tray and window processes.
 //!
 //! On Unix, each role owns a Unix domain socket in $XDG_RUNTIME_DIR.
-//! On non-Unix (Windows), the window runs directly without Unix socket locking.
+//! On Windows, the window owns a loopback TCP port. The port is the lock and the
+//! channel for commands from a second launch.
 
 use std::sync::mpsc::{channel, Receiver};
 
@@ -12,7 +13,6 @@ pub enum WindowCommand {
     CheckUpdates,
 }
 
-#[cfg(any(unix, test))]
 impl WindowCommand {
     pub fn as_wire(self) -> &'static str {
         match self {
@@ -53,9 +53,7 @@ mod unix_impl {
     use std::time::Duration;
 
     fn runtime_dir() -> PathBuf {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+        argbfy_core::config::AppConfig::runtime_dir()
     }
 
     pub fn tray_socket() -> PathBuf {
@@ -88,37 +86,36 @@ mod unix_impl {
         if send(&sock, "ping") {
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--minimized")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let _ = spawn_reaped(&mut cmd);
+        start_gui(&["--minimized"], true);
+    }
+
+    /// Start this program again with the given arguments.
+    fn start_gui(args: &[&str], quiet: bool) {
+        let result = crate::system::gui_exe_path().and_then(|exe| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(args);
+            if quiet {
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            spawn_reaped(&mut cmd)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", exe.display())))
+        });
+        if let Err(e) = result {
+            eprintln!("argbfy-gui: cannot start {}: {e}", args.join(" "));
         }
     }
 
     pub fn open_or_focus_window() {
-        let sock = window_socket();
-        if send(&sock, WindowCommand::Raise.as_wire()) {
-            return;
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--window");
-            let _ = spawn_reaped(&mut cmd);
+        if !send(&window_socket(), WindowCommand::Raise.as_wire()) {
+            start_gui(&["--window"], false);
         }
     }
 
     pub fn open_check_updates() {
-        let sock = window_socket();
-        if send(&sock, WindowCommand::CheckUpdates.as_wire()) {
-            return;
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.args(["--window", "--check-updates"]);
-            let _ = spawn_reaped(&mut cmd);
+        if !send(&window_socket(), WindowCommand::CheckUpdates.as_wire()) {
+            start_gui(&["--window", "--check-updates"], false);
         }
     }
 
@@ -174,10 +171,91 @@ mod unix_impl {
 #[cfg(unix)]
 pub use unix_impl::*;
 
+/// Single-instance lock on a loopback TCP port. Only one process can bind it.
+#[cfg(any(not(unix), test))]
+mod tcp_lock {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_LINE: u64 = 1024;
+    const ACK: &str = "argbfy-window-ok";
+
+    fn read_line(stream: &TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(TIMEOUT));
+        let _ = stream.set_write_timeout(Some(TIMEOUT));
+        let mut line = String::new();
+        let _ = BufReader::new(stream.take(MAX_LINE)).read_line(&mut line);
+        line.trim_end().to_string()
+    }
+
+    /// Ask the window of the same user to run `command`. All users share the
+    /// loopback ports, so the request contains the user name.
+    fn ask(addr: SocketAddr, user: &str, command: WindowCommand) -> bool {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, TIMEOUT) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(TIMEOUT));
+        writeln!(stream, "{} {user}", command.as_wire()).is_ok() && read_line(&stream) == ACK
+    }
+
+    /// Returns None when a window of this user runs and accepted the command.
+    pub fn claim(
+        addr: SocketAddr,
+        user: &str,
+        initial: WindowCommand,
+    ) -> Option<Receiver<WindowCommand>> {
+        claim_with(TcpListener::bind(addr), addr, user, initial)
+    }
+
+    /// `listener` is the result of the attempt to get the port.
+    pub fn claim_with(
+        listener: std::io::Result<TcpListener>,
+        addr: SocketAddr,
+        user: &str,
+        initial: WindowCommand,
+    ) -> Option<Receiver<WindowCommand>> {
+        let (tx, rx) = channel();
+        let Ok(listener) = listener else {
+            if ask(addr, user, initial) {
+                return None;
+            }
+            // A different program or user has the port. Open a window.
+            return Some(rx);
+        };
+        let user = user.to_string();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let line = read_line(&stream);
+                let Some((command, sender)) = line.split_once(' ') else {
+                    continue;
+                };
+                if sender != user {
+                    continue;
+                }
+                if let Some(command) = WindowCommand::parse(command) {
+                    if tx.send(command).is_err() {
+                        break;
+                    }
+                    let _ = writeln!(stream, "{ACK}");
+                }
+            }
+        });
+        Some(rx)
+    }
+}
+
+/// Loopback port of the window. The daemon uses 47391.
 #[cfg(not(unix))]
-pub fn claim_window(_initial: WindowCommand) -> Option<Receiver<WindowCommand>> {
-    let (_tx, rx) = channel();
-    Some(rx)
+const WINDOW_TCP_PORT: u16 = 47392;
+
+#[cfg(not(unix))]
+pub fn claim_window(initial: WindowCommand) -> Option<Receiver<WindowCommand>> {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], WINDOW_TCP_PORT));
+    tcp_lock::claim(addr, &user, initial)
 }
 
 #[cfg(not(unix))]
@@ -203,6 +281,24 @@ mod tests {
             Some(WindowCommand::CheckUpdates)
         );
         assert_eq!(WindowCommand::parse("unknown"), None);
+    }
+
+    #[test]
+    fn tcp_lock_permits_one_window_for_each_user() {
+        use std::time::Duration;
+        // Keep the port open. Another process could get it after a release.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first =
+            tcp_lock::claim_with(Ok(listener), addr, "ann lee", WindowCommand::Raise).unwrap();
+        assert!(first.try_recv().is_err(), "the first launch sends nothing");
+        assert!(tcp_lock::claim(addr, "ann lee", WindowCommand::CheckUpdates).is_none());
+        assert_eq!(
+            first.recv_timeout(Duration::from_secs(5)),
+            Ok(WindowCommand::CheckUpdates)
+        );
+        assert!(tcp_lock::claim(addr, "bob", WindowCommand::Raise).is_some());
+        assert!(first.try_recv().is_err());
     }
 
     #[test]

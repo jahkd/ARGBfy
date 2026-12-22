@@ -5,9 +5,18 @@
 use std::collections::HashMap;
 
 use crate::color::{Hsv, Rgb};
+use crate::controller::DeviceInfo;
+use std::time::Duration;
 
 /// Frame interval for the daemon animation loop (10 FPS).
 pub const FRAME_INTERVAL_MS: u64 = 100;
+
+/// Length of one effect pattern. Longer zones repeat the pattern.
+///
+/// The LED count of an ARGB header is often larger than the number of LEDs that
+/// are connected. The first LEDs must show the complete pattern, so a fan shows
+/// all colors.
+pub const PATTERN_LEDS: usize = 12;
 
 /// Tracks the last rendered RGB frame per `(device, zone)` so the daemon skips
 /// redundant USB/transport writes when quantized or dimmed frames are identical.
@@ -31,6 +40,24 @@ impl FrameCache {
     /// Records `frame` as the last frame sent for `(device, zone)`.
     pub fn record(&mut self, device: usize, zone: usize, frame: Vec<Rgb>) {
         self.last.insert((device, zone), frame);
+    }
+
+    /// Forget all frames of one device. Its state is unknown after an error.
+    pub fn forget(&mut self, device: usize) {
+        self.last.retain(|(d, _), _| *d != device);
+    }
+}
+
+/// Shortest time between two animation frames for a controller.
+///
+/// Smart lights open one HTTP or TCP connection for each frame, so they get at
+/// most 2 frames per second. USB controllers and UDP pixel protocols have no limit.
+pub fn min_frame_interval(info: &DeviceInfo) -> Duration {
+    match info.driver.as_str() {
+        "wled-http" | "philips-hue" | "nanoleaf" | "elgato" | "yeelight" | "kasa" | "ha-mqtt" => {
+            Duration::from_millis(500)
+        }
+        _ => Duration::ZERO,
     }
 }
 
@@ -110,7 +137,7 @@ pub fn render_frame(mode: &str, count: usize, time_s: f64, color: Option<Rgb>) -
     if count == 0 {
         return Vec::new();
     }
-    let n = count as f64;
+    let span = count.min(PATTERN_LEDS);
     let base = color.unwrap_or(Rgb {
         r: 0,
         g: 0x66,
@@ -120,7 +147,8 @@ pub fn render_frame(mode: &str, count: usize, time_s: f64, color: Option<Rgb>) -
     let t = time_s.max(0.0);
     (0..count)
         .map(|i| {
-            let p = i as f64 / n;
+            // Position in the pattern, from 0 to 1.
+            let p = (i % span) as f64 / span as f64;
             match name.as_str() {
                 "spectrum" | "spectrum cycle" => hue(t * 60.0),
                 "spectrum cycle breathing" => {
@@ -198,7 +226,7 @@ pub fn render_frame(mode: &str, count: usize, time_s: f64, color: Option<Rgb>) -
                     dim(base, level)
                 }
                 "flashing" => {
-                    if (t * 2.0).fract() < 0.5 {
+                    if t.fract() < 0.5 {
                         base
                     } else {
                         Rgb::BLACK
@@ -259,21 +287,21 @@ pub fn render_frame(mode: &str, count: usize, time_s: f64, color: Option<Rgb>) -
                         let x = (phase - center) / width;
                         (-x * x).exp()
                     };
-                    let level = beat(0.08, 0.05).max(0.7 * beat(0.28, 0.05));
+                    // Each beat is wider than one frame, so no beat is lost.
+                    let level = beat(0.12, 0.09).max(0.7 * beat(0.42, 0.09));
                     dim(c, 0.05 + 0.95 * level)
                 }
                 "police" => {
-                    // Red and blue halves alternating with a double flash.
-                    let slot = (t * 8.0) as u64 % 8;
-                    let left = p < 0.5;
-                    let red_on = matches!(slot, 0 | 2);
-                    let blue_on = matches!(slot, 4 | 6);
-                    if left && red_on {
-                        Rgb { r: 255, g: 0, b: 0 }
-                    } else if !left && blue_on {
-                        Rgb { r: 0, g: 0, b: 255 }
-                    } else {
+                    // A double flash with red and blue halves. Then the halves
+                    // exchange their colors, so each LED shows red and blue.
+                    // A slot is longer than one frame, so no flash is lost.
+                    let slot = (t * 5.0) as u64 % 8;
+                    if slot % 2 == 1 {
                         Rgb::BLACK
+                    } else if (slot < 4) == (p < 0.5) {
+                        Rgb { r: 255, g: 0, b: 0 }
+                    } else {
+                        Rgb { r: 0, g: 0, b: 255 }
                     }
                 }
                 "fire" => {
@@ -284,7 +312,8 @@ pub fn render_frame(mode: &str, count: usize, time_s: f64, color: Option<Rgb>) -
                     dim(Rgb { r: 255, g, b: 0 }, heat)
                 }
                 "strobe" => {
-                    if (t * 10.0).fract() < 0.2 {
+                    // Each half is longer than one frame, so no flash is lost.
+                    if (t * 2.5).fract() < 0.5 {
                         color.unwrap_or(Rgb {
                             r: 255,
                             g: 255,
@@ -405,13 +434,17 @@ mod tests {
     }
 
     #[test]
-    fn police_alternates_red_and_blue_halves() {
-        let red = render_frame("Police", 10, 0.0, None);
-        assert_eq!(red[0], Rgb { r: 255, g: 0, b: 0 });
-        assert_eq!(red[9], Rgb::BLACK);
-        let blue = render_frame("Police", 10, 0.5, None);
-        assert_eq!(blue[0], Rgb::BLACK);
-        assert_eq!(blue[9], Rgb { r: 0, g: 0, b: 255 });
+    fn police_halves_exchange_their_colors() {
+        let red = Rgb { r: 255, g: 0, b: 0 };
+        let blue = Rgb { r: 0, g: 0, b: 255 };
+        let first = render_frame("Police", 12, 0.1, None);
+        assert_eq!((first[0], first[11]), (red, blue));
+        let second = render_frame("Police", 12, 0.9, None);
+        assert_eq!((second[0], second[11]), (blue, red));
+        // Dark between the two flashes.
+        assert!(render_frame("Police", 12, 0.3, None)
+            .iter()
+            .all(|c| *c == Rgb::BLACK));
     }
 
     #[test]
@@ -466,5 +499,11 @@ mod tests {
         assert!(cache.has_changed(0, 1, &frame_b));
         cache.record(0, 1, frame_b.clone());
         assert!(!cache.has_changed(0, 1, &frame_b));
+
+        // After an error, the device gets the same frame again.
+        cache.record(1, 0, frame_b.clone());
+        cache.forget(0);
+        assert!(cache.has_changed(0, 1, &frame_b));
+        assert!(!cache.has_changed(1, 0, &frame_b));
     }
 }

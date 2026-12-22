@@ -4,6 +4,91 @@ This file lists the notable changes in each ARGBfy release.
 It uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-22
+
+This release fixes the problems from a full audit of the program.
+
+### Upgrade Notes
+- **RGB memory and graphics cards on Linux:** the packages do not give access to I2C buses any more. If you use `smbus_enabled = true`, install the rules again with `argbfy udev --smbus`. See README.md.
+- **Philips Hue and Nanoleaf:** older versions show the API key or the token in `argbfy list`. If you published this output, make a new key.
+- **Windows:** update the CLI, the GUI, and the daemon together. The daemon refuses requests from older versions.
+- **AppImage:** if you turned on autostart in an older version, turn it off and on again one time.
+- **Zone sizes of MSI and Gigabyte mainboards:** set the sizes again. The zone list of these mainboards changed, so ARGBfy does not use the old values.
+- **Supported devices:** the number of USB device IDs changes from 1,213 to 1,123. We removed the models whose packet format we did not find in a reference.
+
+### Fixed: Effects and Profiles
+- **Police Lights showed only red on fans.** The effect put red on the first half of the header and blue on the second half. A header has 120 LEDs by default, so the blue half was on LEDs that do not exist. All software effects now repeat their pattern every 12 LEDs. Each LED of Police Lights shows red and blue.
+- **Rainbow, Wave, and Chase effects showed few colors on fans** for the same reason.
+- **Built-in gradients did not show all colors on small fans.** The 31 gradients now repeat every 12 LEDs. ARGBfy updates your saved copies if you did not change them.
+- **Flashes were lost.** Some flashes of Strobe, Heartbeat, and Police Lights were shorter than one frame.
+- **ARGBfy dimmed a saved profile with a changed luminosity two times.**
+
+### Fixed: Daemon
+- **The daemon used too much CPU time.** It listed all USB devices every 2 seconds. On Linux it now lists them only after a change, and at least every 60 seconds.
+- **Lighting of other controllers and zones was lost after a resume or a rescan.** The daemon remembered only the last action. It now remembers the lighting of each controller and each zone.
+- **After an unplug, lighting could go to a different controller.**
+- **One failed controller stopped the action for all later controllers.** The daemon now continues and returns a warning.
+- **An offline network light blocked the daemon.** A controller that fails now waits up to 30 seconds before the next try. The daemon finds WLED, Twinkly, and OpenRGB endpoints that were offline at login.
+- **A luminosity change turned all LEDs off** when no lighting was active.
+- **The CLI and the GUI opened the hardware when the daemon was busy.** They now open it only when no daemon is present.
+- **ARGBfy replaced a `config.toml` that it could not read with defaults.** It now makes a backup and shows a warning.
+- `argbfy systemd` wrote a fixed profile into the unit. The unit now uses `startup_profile`.
+
+### Fixed: Controllers
+- **Many drivers sent packets that the devices do not accept.** These drivers now use the packet format of each model:
+  - Motherboards, hubs, and coolers: MSI, Gigabyte, ASRock, Lian Li, NZXT, Cooler Master, Nollie, Corsair, and Thermaltake Riing.
+  - Peripherals: Razer, Logitech, SteelSeries, HyperX, ASUS ROG, Wooting, DRGB, and QMK.
+- **Safety:** the drivers identify a device before the first write when the protocol has a query. The MSI driver refuses the boards that OpenRGB marks as untested.
+- **Graphics cards:** the drivers now use an exact list of 734 cards. They do not probe other cards or display buses.
+- **WLED:** a solid color works after a gradient. Strips with more than 256 LEDs work.
+- **LIFX:** bulbs come on again after Dark Zero.
+- **Twinkly:** RGBW strings work. The login renews before it expires.
+- **Kasa, Yeelight, and MQTT** report rejected commands and logins. Kasa light strips work.
+- **OpenRGB bridge:** all LEDs of each remote device work, not only the first 16.
+- **OpenRGB SDK server:** clients see the correct modes and device types. Single-LED and mode commands work.
+- **Serial strips** use the correct baud rate and do not block the daemon.
+- Saved zone sizes now apply to network and serial controllers.
+
+### Fixed: GUI
+- All hardware and daemon requests run on a separate thread, so the window does not freeze.
+- The Windows light theme no longer makes the text unreadable.
+- **Start on login** works on Windows and with an AppImage.
+- The Lighting target follows its controller after a hotplug.
+- The tray opens the window after an upgrade.
+- Settings finds the udev rules of the packages.
+- The GUI asks before it replaces a saved profile.
+
+### Fixed: Packages
+- **The Linux programs did not start on most distributions.** The x86_64 GUI needed glibc 2.43. All Linux programs now need glibc 2.35.
+- **The Windows programs needed the Visual C++ runtime.** They no longer need it.
+- The `.deb` and `.rpm` packages declare their dependencies.
+- The Windows installer stops the daemon before it changes files. The uninstaller removes the `PATH` entry.
+- The release has an AppImage for armv7.
+
+### Security
+- API keys and tokens do not appear in the device list, in errors, or in logs.
+- On Windows, the daemon requires a token with each request, because all local accounts can open its port.
+- The updater stops when a release has no checksum file. It replaces all binaries or none.
+- The `zip` crate changes from 2.6.1 to 9.10.0. This fixes six published advisories.
+- The release workflow uses a full commit ID for each action. Only the publish job can write to the repository.
+- `Cargo.lock` is in the repository, and all builds use it.
+
+### Added
+- `argbfy stop` stops the daemon.
+- `argbfy udev --smbus` and `argbfy udev --connected`.
+- The Devices & Zones tab shows the devices that ARGBfy cannot open, and the commands that give access.
+- Screen readers can read the names of the GUI controls.
+- Keychron keyboards with stock firmware, more Logitech keyboards, and two Razer devices.
+- `scripts/check.sh` runs the CI gates, CodeQL, and `cargo audit` on your computer.
+
+### Removed
+- The ZOTAC graphics card driver, because these cards save each color to flash memory.
+- PawnIO support on Windows. It never found a device. SMBus and I2C need Linux.
+- `SHA256SUMS.txt`. Use `SHA256SUMS`.
+
+### Notes
+- We tested the ASUS Aura USB driver on real hardware. Mock devices test the other drivers.
+
 ## [1.2.1] - 2026-12-22
 
 ### Fixed

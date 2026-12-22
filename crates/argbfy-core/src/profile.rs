@@ -1,5 +1,6 @@
 //! Lighting profiles, built-in categorized catalog, luminosity scaling, and hardware application.
 
+use crate::animation::PATTERN_LEDS;
 use crate::color::{interpolate_palette, scale_colors, LuminosityCurve, Rgb};
 use crate::config::AppConfig;
 use crate::controller::{ControllerError, Result, RgbController};
@@ -152,6 +153,9 @@ impl Profile {
     }
 
     /// Return a new profile with luminosity scaled to percent (0..=100).
+    ///
+    /// The new profile contains the scaled colors, so its own luminosity is 100.
+    /// A hardware mode without a color has nothing to scale and keeps `percent`.
     pub fn scaled(&self, percent: u8, curve: LuminosityCurve, new_name: Option<String>) -> Self {
         let pct = percent.min(100);
         let effect = match &self.effect {
@@ -174,8 +178,11 @@ impl Profile {
             name: new_name.unwrap_or_else(|| self.name.clone()),
             category: self.category,
             description: self.description.clone(),
+            luminosity: match &effect {
+                ProfileEffect::HardwareMode { color: None, .. } => pct,
+                _ => 100,
+            },
             effect,
-            luminosity: pct,
         }
     }
 
@@ -204,6 +211,7 @@ impl Profile {
             } => {
                 let scaled_palette = scale_colors(palette, effective_lum, curve);
                 let zone_counts: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
+                let mut zones = Vec::new();
                 for (zi, count) in zone_counts.into_iter().enumerate() {
                     if count == 0 {
                         continue;
@@ -213,8 +221,9 @@ impl Profile {
                     } else {
                         interpolate_palette(&scaled_palette, count, *cycle_leds)
                     };
-                    ctrl.set_zone_leds(zi, &colors)?;
+                    zones.push((zi, colors));
                 }
+                ctrl.set_zones(&zones)?;
             }
             ProfileEffect::HardwareMode { mode, color } => {
                 if effective_lum == 0 {
@@ -238,9 +247,11 @@ impl Profile {
                         ctrl.info().name.clone(),
                     ));
                 };
-                let hw_brightness = ctrl.modes()[mode_idx].capabilities.hardware_brightness;
+                let caps = ctrl.modes()[mode_idx].capabilities;
                 let scaled_color = color.map(|c| c.scale_luminosity(effective_lum, curve));
-                if effective_lum < 100 && !hw_brightness && scaled_color.is_none() {
+                let uses_color =
+                    scaled_color.is_some() && (caps.mode_specific_color || caps.per_led);
+                if effective_lum < 100 && !caps.hardware_brightness && !uses_color {
                     warning = Some(format!(
                         "mode '{}' on '{}' is hardware-animated without a hardware brightness slider; luminosity {}% cannot be applied",
                         mode,
@@ -248,7 +259,10 @@ impl Profile {
                         effective_lum
                     ));
                 }
-                ctrl.set_mode(mode_idx, scaled_color, Some(effective_lum))?;
+                // The color already contains the luminosity. A second level here
+                // would dim the LEDs two times.
+                let level = if uses_color { 100 } else { effective_lum };
+                ctrl.set_mode(mode_idx, scaled_color, Some(level))?;
             }
         }
         Ok(warning)
@@ -263,14 +277,15 @@ fn render_software_first_frame(
     curve: LuminosityCurve,
 ) -> Result<()> {
     let counts: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
+    let mut zones = Vec::new();
     for (zi, count) in counts.into_iter().enumerate() {
         if count == 0 {
             continue;
         }
         let frame = crate::animation::render_frame(mode, count, 0.0, color);
-        ctrl.set_zone_leds(zi, &scale_colors(&frame, luminosity, curve))?;
+        zones.push((zi, scale_colors(&frame, luminosity, curve)));
     }
-    Ok(())
+    ctrl.set_zones(&zones)
 }
 
 /// Apply a solid color (already luminosity-scaled by the caller) to one zone.
@@ -390,7 +405,7 @@ impl Profile {
     }
 }
 
-/// Delete a saved profile JSON file by name. Built-in presets can be re-created with 'profile init'.
+/// Check that a profile name is safe to use as a file name.
 pub fn validate_profile_name(name: &str) -> Result<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty()
@@ -420,6 +435,7 @@ fn is_single_normal_component(name: &str) -> bool {
     )
 }
 
+/// Delete a saved profile JSON file by name. 'profile init' creates the built-in presets again.
 pub fn delete_profile(name: &str) -> Result<bool> {
     let safe = validate_profile_name(name)?;
     let path = AppConfig::profiles_dir().join(format!("{safe}.json"));
@@ -709,7 +725,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#5E81AC"),
                     hex("#8FBCBB"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -724,7 +740,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#2E2A6E"),
                     hex("#14213D"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -734,7 +750,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Monochrome slate and steel gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#2E3440"), hex("#6B7A8F"), hex("#B8C4D6")],
-                cycle_leds: 24,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -744,7 +760,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Warm amber to soft cream gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#FF9E4A"), hex("#FFC98B"), hex("#FFE7C2")],
-                cycle_leds: 24,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -760,7 +776,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#9D00FF"),
                     hex("#FF006E"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -775,7 +791,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#00B8FF"),
                     hex("#FF5F1F"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -790,7 +806,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#01CDFE"),
                     hex("#05FFA1"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -805,7 +821,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#008F11"),
                     hex("#00CC33"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -820,7 +836,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#8BE9FD"),
                     hex("#6272A4"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -835,7 +851,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#F7768E"),
                     hex("#7DCFFF"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -850,7 +866,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#8C1EFF"),
                     hex("#00E5FF"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -869,7 +885,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Hot pink, aqua, and purple gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#FF3CAC"), hex("#2BD2FF"), hex("#784BA0")],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -879,7 +895,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Acid green, yellow, and magenta gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#B6FF00"), hex("#FFF000"), hex("#FF00C8")],
-                cycle_leds: 14,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -889,7 +905,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Neon pink and electric blue gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#FF2079"), hex("#1C1CFF")],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -906,7 +922,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#004DFF"),
                     hex("#750787"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -921,7 +937,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FFFFFF"),
                     hex("#F5A9B8"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -931,7 +947,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             description: "Magenta, lavender, and royal blue flag gradient".into(),
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#D60270"), hex("#9B4F96"), hex("#0038A8")],
-                cycle_leds: 15,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -947,7 +963,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#7B2CBF"),
                     hex("#00E5A0"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -962,7 +978,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FF2E93"),
                     hex("#6A0DAD"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -977,7 +993,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#00D4FF"),
                     hex("#003B99"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -992,7 +1008,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FF7A00"),
                     hex("#CC1100"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1007,7 +1023,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#6BBF59"),
                     hex("#2E5E2A"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1022,7 +1038,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#4FA3D1"),
                     hex("#BFE9FF"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1037,7 +1053,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FFF0F5"),
                     hex("#F7B7C8"),
                 ],
-                cycle_leds: 18,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1052,7 +1068,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FFE29A"),
                     hex("#9AD0EC"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1067,7 +1083,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#03E1FF"),
                     hex("#2B1055"),
                 ],
-                cycle_leds: 22,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1082,7 +1098,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#00337A"),
                     hex("#001233"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1097,7 +1113,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#95D5B2"),
                     hex("#2D6A4F"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1112,7 +1128,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#8E44AD"),
                     hex("#FF6FD8"),
                 ],
-                cycle_leds: 22,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1127,7 +1143,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FF9100"),
                     hex("#FFC400"),
                 ],
-                cycle_leds: 16,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1142,7 +1158,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FFB000"),
                     hex("#A0522D"),
                 ],
-                cycle_leds: 20,
+                cycle_leds: PATTERN_LEDS,
             },
             luminosity: 100,
         },
@@ -1477,12 +1493,34 @@ pub fn sync_builtin_profiles() -> Result<usize> {
     sync_builtin_profiles_in(&AppConfig::profiles_dir())
 }
 
+/// True when a saved built-in gradient has the colors of `preset` and a pattern
+/// length from version 1.2.1 or older (14 to 24 LEDs). A small fan does not show
+/// all colors of such a pattern. A profile that the user changed is different.
+fn has_old_gradient_length(path: &Path, preset: &Profile) -> bool {
+    let saved = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Profile>(&raw).ok());
+    let Some(saved) = saved else {
+        return false;
+    };
+    match (&saved.effect, &preset.effect) {
+        (
+            ProfileEffect::Gradient {
+                palette: old,
+                cycle_leds,
+            },
+            ProfileEffect::Gradient { palette: new, .. },
+        ) => old == new && (14..=24).contains(cycle_leds) && saved.luminosity == preset.luminosity,
+        _ => false,
+    }
+}
+
 pub fn sync_builtin_profiles_in(dir: &Path) -> Result<usize> {
     std::fs::create_dir_all(dir)?;
     let mut changed = 0usize;
     for preset in builtin_profiles() {
         let target = dir.join(format!("{}.json", preset.name));
-        if !target.exists() {
+        if !target.exists() || has_old_gradient_length(&target, &preset) {
             save_profile_to(dir, &preset)?;
             changed += 1;
         }
@@ -2087,5 +2125,123 @@ mod tests {
             .apply(&mut ctrl, Some(50), LuminosityCurve::Perceptual)
             .unwrap();
         assert!(warn_hw.is_some());
+    }
+
+    #[test]
+    fn scaled_profile_is_dimmed_one_time() {
+        let white = Profile {
+            name: "w".into(),
+            category: ProfileCategory::Custom,
+            description: String::new(),
+            effect: ProfileEffect::Solid { color: Rgb::WHITE },
+            luminosity: 100,
+        };
+        let curve = LuminosityCurve::Perceptual;
+        let half = white.scaled(50, curve, Some("half".into()));
+        assert_eq!(half.luminosity, 100);
+        let want = Rgb::WHITE.scale_luminosity(50, curve);
+
+        let http = std::sync::Arc::new(crate::transport::MockHttpTransport::new());
+        let mut ctrl = mock_wled(&http);
+        half.apply(&mut ctrl, None, curve).unwrap();
+        let body = http.recorded_requests().pop().unwrap().body.unwrap();
+        assert_eq!(
+            body["seg"][0]["col"][0],
+            serde_json::json!([want.r, want.g, want.b])
+        );
+
+        let mode = Profile {
+            effect: ProfileEffect::HardwareMode {
+                mode: "Rainbow".into(),
+                color: None,
+            },
+            ..white
+        };
+        assert_eq!(mode.scaled(50, curve, None).luminosity, 50);
+    }
+
+    fn mock_wled(
+        http: &std::sync::Arc<crate::transport::MockHttpTransport>,
+    ) -> crate::drivers::wled::WledController {
+        http.push_response(200, r#"{"name":"W","mac":"aa","leds":{"count":3}}"#);
+        crate::drivers::wled::WledController::connect_with_transport("w", http.clone()).unwrap()
+    }
+
+    #[test]
+    fn mode_with_color_equals_solid_color_at_half_luminosity() {
+        let http = std::sync::Arc::new(crate::transport::MockHttpTransport::new());
+        let mut ctrl = mock_wled(&http);
+        let color = Rgb::new(200, 100, 50);
+        for effect in [
+            ProfileEffect::Solid { color },
+            ProfileEffect::HardwareMode {
+                mode: "Static".into(),
+                color: Some(color),
+            },
+            ProfileEffect::HardwareMode {
+                mode: "Direct".into(),
+                color: Some(color),
+            },
+        ] {
+            Profile {
+                name: "p".into(),
+                category: ProfileCategory::Custom,
+                description: String::new(),
+                effect,
+                luminosity: 100,
+            }
+            .apply(&mut ctrl, Some(50), LuminosityCurve::Perceptual)
+            .unwrap();
+        }
+        let bodies: Vec<_> = http
+            .recorded_requests()
+            .into_iter()
+            .filter_map(|r| r.body)
+            .collect();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["bri"], 255);
+        assert_eq!(bodies[1], bodies[0]);
+        assert_eq!(bodies[2], bodies[0]);
+    }
+
+    #[test]
+    fn sync_updates_old_gradient_lengths_and_keeps_user_changes() {
+        let dir = std::env::temp_dir().join(format!("argbfy-gradient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let preset = |name: &str| {
+            builtin_profiles()
+                .into_iter()
+                .find(|p| p.name == name)
+                .unwrap()
+        };
+        let with_length = |name: &str, length: usize| {
+            let mut p = preset(name);
+            if let ProfileEffect::Gradient { cycle_leds, .. } = &mut p.effect {
+                *cycle_leds = length;
+            }
+            p
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        save_profile_to(&dir, &with_length("Pride", 18)).unwrap();
+        // The user selected a longer pattern, and other colors.
+        save_profile_to(&dir, &with_length("Ember", 60)).unwrap();
+        let mut own = with_length("Galaxy", 22);
+        if let ProfileEffect::Gradient { palette, .. } = &mut own.effect {
+            palette[0] = Rgb::WHITE;
+        }
+        save_profile_to(&dir, &own).unwrap();
+
+        sync_builtin_profiles_in(&dir).unwrap();
+        let length = |name: &str| {
+            let raw = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+            match serde_json::from_str::<Profile>(&raw).unwrap().effect {
+                ProfileEffect::Gradient { cycle_leds, .. } => cycle_leds,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(length("Pride"), PATTERN_LEDS);
+        assert_eq!(length("Ember"), 60);
+        assert_eq!(length("Galaxy"), 22);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

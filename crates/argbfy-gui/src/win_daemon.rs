@@ -5,10 +5,13 @@
 //! background, so the startup profile is applied at login and the daemon's
 //! hotplug watcher applies it again after resume or a USB reconnect.
 
-use argbfy_core::config::AppConfig;
-use argbfy_core::ipc::daemon_available;
+use argbfy_core::ipc::daemon_present;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Longest wait for the socket of a new daemon.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Process creation flag: no console window for a console program.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -19,9 +22,11 @@ fn cli_path() -> Option<PathBuf> {
     cli.exists().then_some(cli)
 }
 
-/// Start the daemon if no daemon answers. Returns an error message for the log.
+/// Start the daemon if no daemon runs, and wait until it owns the port. Without
+/// the wait, the window opens the hardware at the same time as the daemon.
+/// Returns an error message for the log.
 pub fn ensure_daemon_running() -> Result<(), String> {
-    if daemon_available(&AppConfig::default_socket_path()) {
+    if daemon_present() {
         return Ok(());
     }
     let cli = cli_path().ok_or("argbfy.exe is not in the same folder as argbfy-gui.exe")?;
@@ -32,6 +37,13 @@ pub fn ensure_daemon_running() -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot start argbfy.exe daemon: {e}"))
+        .map_err(|e| format!("cannot start argbfy.exe daemon: {e}"))?;
+    let start = Instant::now();
+    while !daemon_present() {
+        if start.elapsed() >= START_TIMEOUT {
+            return Err("argbfy.exe daemon does not accept connections".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }

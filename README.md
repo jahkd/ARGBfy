@@ -1,16 +1,17 @@
 # ARGBfy
 
-ARGBfy controls RGB and ARGB lighting on Linux and Windows. It has a CLI, a background daemon, a desktop GUI, and a tray icon on Linux. It supports 53 drivers, 1,213 USB device IDs, and 81 built-in profiles.
+ARGBfy controls RGB and ARGB lighting on Linux and Windows. It has a CLI, a background daemon, a desktop GUI, and a tray icon on Linux. It has 52 drivers, 1,123 USB device IDs, and 81 built-in profiles.
 
 ## What ARGBfy Does Differently
 
 ARGBfy uses the OpenRGB source code as a protocol reference. It adds these behaviors:
 
 - **It finds controllers that appear after startup.** At login, the daemon can start before Linux gives you access to `/dev/hidraw*`. The daemon checks every 2 seconds. When a controller appears, becomes accessible, or reconnects, the daemon detects it and applies your lighting again. You do not set a detection delay.
-- **It applies your lighting again after suspend.** Many controllers go back to the firmware effect after a resume. The daemon detects the resume and sends your last lighting again.
+- **It applies your lighting again after suspend.** Many controllers go back to the firmware effect after a resume. The daemon detects the resume. It sends the lighting of each controller and each zone again.
 - **It dims hardware effects that have no brightness control.** The daemon renders these effects in software at the brightness that you set.
 - **It renders effects that the hardware does not have.** Examples: Candle Flicker, Fireplace, Heartbeat, Starfield.
-- **It identifies a device before it writes to it.** For example, the QMK driver does not send commands to a keyboard with stock VIA firmware.
+- **One controller that fails does not stop the others.** The daemon reports the failure as a warning. It tries an unreachable network light again later.
+- **It identifies a device before it writes to it, when the protocol has a query.** For example, the QMK driver does not send commands to a keyboard with stock VIA firmware.
 - **It sends no data that you did not request.** ARGBfy has no telemetry. It checks for updates only when you ask.
 
 ## Components
@@ -27,15 +28,24 @@ ARGBfy is a Rust workspace with three crates:
 
 Run `argbfy drivers` to see the full list of devices.
 
+The packet formats come from the OpenRGB, OpenRazer, and liquidctl sources. Tests check the exact bytes with mock devices. We tested only the ASUS Aura USB driver on real hardware. If your controller does not work correctly, open an issue.
+
 | Transport | Drivers | Devices |
 |---|---|---|
-| USB HID (23) | `asus-aura-usb`, `asus-rog-peripherals`, `corsair-lighting-node`, `corsair-hydro-platinum`, `corsair-icue-link`, `nzxt-hue2`, `nzxt-kraken2`, `nzxt-smart-device-v1`, `msi-mystic-light`, `gigabyte-rgb-fusion2`, `asrock-polychrome-usb`, `lianli-uni-hub`, `coolermaster-argb`, `thermaltake-evga`, `razer-chroma`, `qmk-openrgb`, `logitech-hidpp`, `steelseries`, `hyperx`, `wooting`, `nollie-hid`, `drgb-hid`, `hid-lamparray` | Motherboards, ARGB hubs, fans, AIO coolers, cases, keyboards, mice, headsets, and HID LampArray devices. |
+| USB HID (23) | `asus-aura-usb`, `asus-rog-peripherals`, `corsair-lighting-node`, `corsair-hydro-platinum`, `corsair-icue-link`, `nzxt-hue2`, `nzxt-kraken2`, `nzxt-smart-device-v1`, `msi-mystic-light`, `gigabyte-rgb-fusion2`, `asrock-polychrome-usb`, `lianli-uni-hub`, `coolermaster-argb`, `thermaltake-riing`, `razer-chroma`, `qmk-openrgb`, `logitech-hidpp`, `steelseries`, `hyperx`, `wooting`, `nollie-hid`, `drgb-hid`, `hid-lamparray` | Motherboards, ARGB hubs, fans, AIO coolers, cases, keyboards, mice, headsets, and HID LampArray devices. |
 | Network (15) | `wled-http`, `e131-sacn`, `ddp-udp`, `artnet-dmx`, `govee-lan`, `wiz-udp`, `twinkly-xled`, `philips-hue`, `nanoleaf`, `lifx`, `yeelight`, `tplink-kasa`, `elgato`, `home-assistant-mqtt`, `openrgb-sdk-bridge` | LED strips, smart lights, and controllers in an OpenRGB SDK server. You add each endpoint in `config.toml` or in Settings. |
-| USB serial (2) | `serial-adalight`, `serial-tpm2` | Arduino, ESP, and RP2040 LED strips. |
-| Linux sysfs (1) | `linux-sysfs-leds` | RGB LEDs in `/sys/class/leds`, for example laptop keyboards. |
-| SMBus/I2C (12, opt-in) | `ene-smbus`, `corsair-dram-smbus`, `crucial-dram-smbus`, `kingston-fury-smbus`, `asrock-polychrome-smbus`, `asus-gpu-i2c`, `gigabyte-gpu-i2c`, `msi-gpu-i2c`, `evga-gpu-i2c`, `sapphire-gpu-i2c`, `palit-gpu-i2c`, `zotac-gpu-i2c` | RGB memory and graphics cards. Linux uses `/dev/i2c-*`. Windows uses PawnIO. This transport is off until you set `smbus_enabled = true`. |
+| USB serial (2) | `serial-adalight`, `serial-tpm2` | Arduino, ESP, and RP2040 LED strips. Linux only. |
+| Linux sysfs (1) | `linux-sysfs-leds` | RGB LEDs in `/sys/class/leds`, for example laptop keyboards. Your user must be in the group `video`. |
+| SMBus/I2C (11, opt-in) | `ene-smbus`, `corsair-dram-smbus`, `crucial-dram-smbus`, `kingston-fury-smbus`, `asrock-polychrome-smbus`, `asus-gpu-i2c`, `gigabyte-gpu-i2c`, `msi-gpu-i2c`, `evga-gpu-i2c`, `sapphire-gpu-i2c`, `palit-gpu-i2c` | RGB memory, mainboards, and 734 graphics card models. Linux only. See "Use RGB Memory and Graphics Cards". |
 
-ARGBfy has no driver for the Corsair Commander Core and Commander Core XT. These devices need a protocol that ARGBfy does not have yet.
+ARGBfy does not support these devices, because it does not have their protocol yet:
+
+- Corsair Commander Core and Commander Core XT
+- Thermaltake Riing Trio and Riing Quad, and EVGA peripherals
+- Lian Li Strimer L-Connect and GA II Trinity
+- NZXT Kraken 2024 Plus
+- Cooler Master devices other than the ARGB Controller (`2516:1011`)
+- ZOTAC graphics cards
 
 ## Install
 
@@ -43,19 +53,21 @@ ARGBfy has no driver for the Corsair Commander Core and Commander Core XT. These
 
 Download the package for your distribution and architecture from [GitHub Releases](https://github.com/jahkd/ARGBfy/releases).
 
+The packages need glibc 2.35 or newer. Examples: Ubuntu 22.04, Linux Mint 21, Debian 12, Raspberry Pi OS 12, and later versions. RHEL 9 has glibc 2.34, so the packages do not work on it.
+
 | Format | x86_64 | aarch64 | armv7 |
 |---|---|---|---|
 | Debian, Ubuntu, Mint, Raspberry Pi OS | `argbfy_<version>_amd64.deb` | `argbfy_<version>_arm64.deb` | `argbfy_<version>_armhf.deb` |
-| Fedora, RHEL, openSUSE | `argbfy-<version>-1.x86_64.rpm` | `argbfy-<version>-1.aarch64.rpm` | `argbfy-<version>-1.armv7hl.rpm` |
-| AppImage | `argbfy-<version>-linux-x86_64.AppImage` | `argbfy-<version>-linux-aarch64.AppImage` | When available |
+| Fedora, openSUSE | `argbfy-<version>-1.x86_64.rpm` | `argbfy-<version>-1.aarch64.rpm` | `argbfy-<version>-1.armv7hl.rpm` |
+| AppImage | `argbfy-<version>-linux-x86_64.AppImage` | `argbfy-<version>-linux-aarch64.AppImage` | `argbfy-<version>-linux-armv7.AppImage` |
 | Archive (Arch, other distributions) | `argbfy-linux-x86_64.tar.gz` | `argbfy-linux-aarch64.tar.gz` | `argbfy-linux-armv7.tar.gz` |
 
 ```bash
 # Debian, Ubuntu
-sudo apt install ./argbfy_1.2.1_amd64.deb
+sudo apt install ./argbfy_1.3.0_amd64.deb
 
-# Fedora, RHEL
-sudo dnf install ./argbfy-1.2.1-1.x86_64.rpm
+# Fedora
+sudo dnf install ./argbfy-1.3.0-1.x86_64.rpm
 
 # Archive
 tar -xzf argbfy-linux-x86_64.tar.gz
@@ -68,9 +80,9 @@ The `.deb` and `.rpm` packages install the binaries in `/usr/bin`, the udev rule
 To run the AppImage:
 
 ```bash
-chmod +x argbfy-1.2.1-linux-x86_64.AppImage
-./argbfy-1.2.1-linux-x86_64.AppImage             # opens the GUI
-./argbfy-1.2.1-linux-x86_64.AppImage --cli list  # runs the CLI
+chmod +x argbfy-1.3.0-linux-x86_64.AppImage
+./argbfy-1.3.0-linux-x86_64.AppImage             # opens the GUI
+./argbfy-1.3.0-linux-x86_64.AppImage --cli list  # runs the CLI
 ```
 
 ### Windows
@@ -83,15 +95,16 @@ chmod +x argbfy-1.2.1-linux-x86_64.AppImage
 - Setup installs ARGBfy for the current user in `%LOCALAPPDATA%\ARGBfy`. You do not need administrator rights.
 - Select **Start the ARGBfy daemon at login** in Setup to apply your startup profile each time you log in.
 - `argbfy.exe` is a console program. `argbfy-gui.exe` opens no console window.
-- Check each download against its `.sha256` file or `SHA256SUMS.txt`.
+- The programs need no Visual C++ runtime.
+- Check each download against its `.sha256` file or `SHA256SUMS`.
 
 ### Build from Source
 
 ```bash
 # Debian, Ubuntu
-sudo apt-get install -y libudev-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
+sudo apt-get install -y libudev-dev pkg-config
 
-cargo build --release --workspace
+cargo build --release --locked --workspace
 install -Dm755 target/release/argbfy ~/.local/bin/argbfy
 install -Dm755 target/release/argbfy-gui ~/.local/bin/argbfy-gui
 ```
@@ -109,6 +122,8 @@ sudo udevadm trigger
 ```
 
 The rules give access to the user at the local seat (`TAG+="uaccess"`). You do not run ARGBfy as `root`.
+
+A LampArray device or a QMK keyboard can be absent from the device list. Connect the device, then use `argbfy udev --connected` in the first command.
 
 ### 2. Start the Daemon at Login
 
@@ -129,6 +144,22 @@ systemctl --user enable --now argbfy.service
 
 The daemon applies the startup profile (`startup_profile` in `config.toml`) when it finds your controllers. If a controller is not accessible at login, the daemon applies the profile when the controller becomes accessible.
 
+### 3. Use RGB Memory and Graphics Cards
+
+SMBus and I2C access is off by default. The rules in the packages do not give access to these buses.
+
+1. Set `smbus_enabled = true` in `config.toml`, or select the SMBus option in Settings.
+2. Load the kernel module with `sudo modprobe i2c-dev`.
+3. Install the rules with SMBus access:
+
+```bash
+argbfy udev --smbus | sudo tee /etc/udev/rules.d/60-argbfy.rules >/dev/null
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+With these rules, each program of the logged-in user can write to the SMBus and GPU I2C adapters. Do not install them if you do not need them.
+
 ## CLI
 
 ```bash
@@ -146,9 +177,10 @@ argbfy profile init              # Install the missing built-in profiles
 argbfy version                   # Show the version, commit, and build date
 argbfy upgrade --check           # Check for a new release. Install nothing.
 argbfy upgrade                   # Install a new release after you confirm
+argbfy stop                      # Stop the daemon
 ```
 
-Add `--direct` to use the controllers without the daemon. Software effects and software dimming need the daemon.
+Without a daemon, the CLI opens the controllers directly. Add `--direct` to bypass a daemon that runs. Software effects and software dimming need the daemon.
 
 ## Profiles
 
@@ -170,7 +202,9 @@ Profiles that you save go in the Custom category.
 
 ## GUI and Tray
 
-- `argbfy-gui` opens the window. Only one window runs at a time. On Linux it also starts the tray icon.
+- `argbfy-gui` opens the window. Only one window runs at a time.
+- The Devices & Zones tab lists the devices that ARGBfy cannot open. It shows the commands that give access.
+- On Linux, `argbfy-gui` also starts the tray icon.
 - `argbfy-gui --minimized` on Linux starts only the tray icon. On Windows it starts the daemon in the background and opens no window.
 - The About tab shows the version and the supported controllers. **Check for Updates** asks before it installs.
 
@@ -179,7 +213,7 @@ Profiles that you save go in the Custom category.
 - **GUI:** Open the About tab and click **Check for Updates**. Read the release notes. Click **Install & Upgrade**.
 - **CLI:** Run `argbfy upgrade`.
 
-The updater replaces the binaries in the folder of the program that runs. It checks the download against `SHA256SUMS`. A mismatch stops the update. On Linux it restarts `argbfy.service`.
+The updater replaces the binaries in the folder of the program that runs. It checks the download against the SHA-256 file of the release. A mismatch or a missing file stops the update. It replaces all binaries or none. On Linux it restarts `argbfy.service`.
 
 The updater does not change a package-managed installation (`/usr/bin`) or an AppImage. For these, install the new `.deb`, `.rpm`, or AppImage.
 
@@ -191,6 +225,7 @@ The updater does not change a package-managed installation (`/usr/bin`) or an Ap
 | The daemon log shows "cannot open yet" | The daemon waits for access and tries again every 2 seconds. If the message continues, install the udev rules. |
 | Lighting is wrong after a reboot | Run `systemctl --user status argbfy.service`. If the status shows `disabled`, run `systemctl --user enable --now argbfy.service`. |
 | A hardware effect does not dim | The daemon dims effects in software. With `--direct`, no daemon runs, so it cannot dim them. |
+| `argbfy list` shows no RGB memory or graphics card | Do the steps in "Use RGB Memory and Graphics Cards". The packages gave I2C access before version 1.3.0. |
 | The daemon does not respond | Run `journalctl --user -u argbfy.service`. Use `--direct` to bypass the daemon. |
 
 ## Documentation

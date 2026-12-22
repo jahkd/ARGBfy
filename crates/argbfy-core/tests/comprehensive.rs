@@ -52,7 +52,11 @@ fn asus_driver_ignores_auxiliary_interface_3() {
 fn nzxt_breathing_and_spectrum_wave_have_distinct_opcodes_and_empty_guard() {
     let handle = MockHidHandle::new();
     let dev = dev_info(0x1E71, 0x2001, 0, 0, 0);
-    let mut ctrl = NzxtController::new(&dev, Box::new(handle.clone()));
+    // Firmware reply
+    let mut reply = vec![0u8; 64];
+    reply[..2].copy_from_slice(&[0x11, 0x01]);
+    handle.push_read_response(reply);
+    let mut ctrl = NzxtController::new(&dev, Box::new(handle.clone())).unwrap();
 
     let b_idx = ctrl.find_mode("Breathing").unwrap();
     let s_idx = ctrl.find_mode("Spectrum Wave").unwrap();
@@ -68,7 +72,11 @@ fn nzxt_breathing_and_spectrum_wave_have_distinct_opcodes_and_empty_guard() {
 fn gigabyte_zones_0_and_1_use_direct_and_zone_2_uses_static_header() {
     let handle = MockHidHandle::new();
     let dev = dev_info(0x048D, 0x5702, 0, 0, 0);
-    let mut ctrl = GigabyteFusionController::new(&dev, Box::new(handle.clone()));
+    // Information report
+    let mut report = vec![0u8; 64];
+    report[..2].copy_from_slice(&[0xCC, 0x01]);
+    handle.push_feature_response(report);
+    let mut ctrl = GigabyteFusionController::new(&dev, Box::new(handle.clone())).unwrap();
 
     ctrl.set_zone_leds(0, &[Rgb::new(10, 20, 30)]).unwrap();
     ctrl.set_zone_leds(1, &[Rgb::new(40, 50, 60)]).unwrap();
@@ -83,23 +91,26 @@ fn gigabyte_zones_0_and_1_use_direct_and_zone_2_uses_static_header() {
 }
 
 #[test]
-fn lianli_chunks_more_than_20_leds() {
+fn lianli_sends_one_color_report_for_more_than_20_leds() {
     let handle = MockHidHandle::new();
-    let dev = dev_info(0x0CF2, 0xA100, 0, 0, 0);
-    let mut ctrl = LianLiController::new(&dev, Box::new(handle.clone()));
+    let dev = dev_info(0x0CF2, 0xA103, 1, 0, 0);
+    let mut ctrl = LianLiController::new(&dev, Box::new(handle.clone())).unwrap();
 
     let before = handle.recorded_writes().len();
     ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3); 45]).unwrap();
     let writes = &handle.recorded_writes()[before..];
-    // 45 LEDs => 3 data packets (20 + 20 + 5) + 1 commit packet = 4 writes
-    assert_eq!(writes.len(), 4);
+    // Start action, one report with all colors, commit
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[1][2..137], [1, 3, 2].repeat(45));
 }
 
 #[test]
 fn corsair_empty_colors_guard_and_hardware_mode_without_color() {
     let handle = MockHidHandle::new();
     let dev = dev_info(0x1B1C, 0x0C0B, 0, 0, 0);
-    let mut ctrl = CorsairController::new(&dev, Box::new(handle.clone()));
+    // Firmware reply
+    handle.push_read_response(vec![0u8; 16]);
+    let mut ctrl = CorsairController::new(&dev, Box::new(handle.clone())).unwrap();
 
     let before = handle.recorded_writes().len();
     ctrl.set_zone_leds(0, &[]).unwrap();
@@ -269,27 +280,65 @@ fn verified_vid_pid_fixes_and_no_duplicates() {
     let descs = reg.descriptors();
     assert_eq!(
         descs.len(),
-        53,
-        "expected 53 built-in drivers across 7 transports"
+        52,
+        "expected 52 built-in drivers across 7 transports"
     );
 
     let all: Vec<_> = descs.iter().flat_map(|d| d.devices.iter()).collect();
-    // Cooler Master: 0x0149 (SK622) and unverified 0x0129 removed; 0x1000, 0x0173, 0x01CB present
-    assert!(!all
+    // Each ID of these drivers has a packet format from a reference.
+    for (id, count) in [
+        ("razer-chroma", 192),
+        ("drgb-hid", 33),
+        ("qmk-openrgb", 426),
+        ("logitech-hidpp", 55),
+        ("steelseries", 75),
+        ("hyperx", 26),
+        ("wooting", 35),
+        ("asus-rog-peripherals", 86),
+    ] {
+        let desc = descs.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(desc.devices.len(), count, "{id}");
+    }
+    // Cooler Master: only the ARGB Controller has a protocol here
+    let cooler_master: Vec<u16> = all
         .iter()
-        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x0149));
-    assert!(!all
-        .iter()
-        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x0129));
-    assert!(all
-        .iter()
-        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x1000));
-    assert!(all
-        .iter()
-        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x0173));
-    assert!(all
-        .iter()
-        .any(|d| d.vendor_id == 0x2516 && d.product_id == 0x01CB));
+        .filter(|d| d.vendor_id == 0x2516)
+        .map(|d| d.product_id)
+        .collect();
+    assert_eq!(cooler_master, [0x1011]);
+
+    // Number of USB IDs for each driver that has a protocol for each model
+    for (id, count) in [
+        ("msi-mystic-light", 90),
+        ("gigabyte-rgb-fusion2", 5),
+        ("asrock-polychrome-usb", 2),
+        ("lianli-uni-hub", 6),
+        ("nzxt-hue2", 21),
+        ("nollie-hid", 16),
+        ("corsair-lighting-node", 7),
+        ("corsair-icue-link", 1),
+        ("thermaltake-riing", 17),
+    ] {
+        let desc = descs.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(desc.devices.len(), count, "{id}");
+    }
+    // These models use protocols that ARGBfy does not have
+    for (vid, pid) in [
+        (0x0CF2, 0xA200),
+        (0x0416, 0x7373),
+        (0x1E71, 0x3014),
+        (0x264A, 0x2260),
+        (0x264A, 0x2135),
+        (0x3842, 0x2608),
+        (0x1462, 0x7B10),
+        (0x1462, 0x7E70),
+    ] {
+        assert!(
+            !all.iter()
+                .any(|d| d.vendor_id == vid && d.product_id == pid),
+            "{vid:04x}:{pid:04x}"
+        );
+    }
 
     // Corsair: 0x0C22 is Hydro H150i Pro XT; 0x0C23 is LT100
     let c22 = all
@@ -333,7 +382,7 @@ fn luminosity_scaling_across_all_new_transports() {
     use argbfy_core::drivers::artnet::ArtNetController;
     use argbfy_core::drivers::ddp::DdpController;
     use argbfy_core::drivers::e131::E131Controller;
-    use argbfy_core::drivers::ene_smbus::EneSmbusController;
+    use argbfy_core::drivers::ene_smbus::{probe_ene, EneSmbusController};
     use argbfy_core::drivers::govee::GoveeController;
     use argbfy_core::drivers::nollie::NollieController;
     use argbfy_core::drivers::serial_strip::SerialStripController;
@@ -413,7 +462,7 @@ fn luminosity_scaling_across_all_new_transports() {
         .unwrap(),
     ));
 
-    let bus = MockSmbusBus::new(SmbusBusInfo {
+    let mut bus = MockSmbusBus::new(SmbusBusInfo {
         bus_id: 0,
         name: "SMBus PIIX4".into(),
         pci_vendor: 0x1022,
@@ -421,13 +470,14 @@ fn luminosity_scaling_across_all_new_transports() {
         pci_subvendor: 0,
         pci_subdevice: 0,
     });
-    bus.set_present(0x70);
-    controllers.push(Box::new(EneSmbusController::new(
-        Box::new(bus),
-        0x70,
-        "AUDA0-E6K5".into(),
-        false,
-    )));
+    for i in 0..16 {
+        bus.set_byte(0x70, 0xA0 + i, i);
+    }
+    bus.set_paged_bytes(0x70, 0x1000, b"AUDA0-E6K5-0101\0");
+    bus.set_paged_bytes(0x70, 0x1030, &[0; 6]);
+    bus.set_paged_bytes(0x70, 0x1C02, &[8]);
+    let ene = probe_ene(&mut bus).remove(0);
+    controllers.push(Box::new(EneSmbusController::new(Box::new(bus), ene)));
 
     let base = Rgb::new(200, 100, 50);
     for ctrl in &mut controllers {
@@ -454,9 +504,21 @@ fn tcp_sysfs_and_openrgb_bridge_detect_cleanly() {
     let http = Arc::new(MockHttpTransport::new());
     let udp = Arc::new(MockUdpTransport::new());
     let tcp = Arc::new(MockTcpTransport::new());
-    tcp.add_endpoint("10.0.0.10:55443", MockTcpStream::new());
-    tcp.add_endpoint("10.0.0.11:9999", MockTcpStream::new());
-    tcp.add_endpoint("10.0.0.12:1883", MockTcpStream::new());
+    // These drivers read a reply from the device.
+    let yeelight = MockTcpStream::new();
+    yeelight.push_read_bytes(b"{\"id\":1,\"result\":[\"ok\"]}\r\n".to_vec());
+    let kasa = MockTcpStream::new();
+    for reply in [
+        r#"{"system":{"get_sysinfo":{"err_code":0}}}"#,
+        r#"{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"err_code":0}}}"#,
+    ] {
+        kasa.push_read_bytes(argbfy_core::drivers::kasa::kasa_encrypt(reply.as_bytes()));
+    }
+    let mqtt = MockTcpStream::new();
+    mqtt.push_read_bytes(vec![0x20, 0x02, 0x00, 0x00]);
+    tcp.add_endpoint("10.0.0.10:55443", yeelight);
+    tcp.add_endpoint("10.0.0.11:9999", kasa);
+    tcp.add_endpoint("10.0.0.12:1883", mqtt);
     let serial = MockSerialTransport::new();
     let sysfs = Arc::new(MockSysfsTransport::new());
     sysfs.add_device(SysfsLedDevice {

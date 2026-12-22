@@ -49,6 +49,8 @@ impl ArtNetController {
             endpoint.name.clone()
         };
 
+        // Two universes on one host need different keys for their saved sizes.
+        let location = format!("{addr}/universe-{}", endpoint.universe);
         Self {
             endpoint,
             transport,
@@ -62,7 +64,7 @@ impl ArtNetController {
                 product_id: 0,
                 firmware: String::new(),
                 serial: String::new(),
-                location: addr,
+                location,
             },
             zones: vec![Zone {
                 name: "ArtDMX Strip".to_string(),

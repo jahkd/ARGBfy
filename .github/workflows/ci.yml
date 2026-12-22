@@ -14,125 +14,106 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  # The same container and scripts as the release workflow. A release build that fails here
+  # does not reach a tag.
   linux:
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
+            target: ""
             check_fmt: true
           - name: linux-aarch64
             os: ubuntu-24.04-arm
+            target: ""
+            check_fmt: false
+          # Cross-compiled. The tests run with qemu-arm.
+          - name: linux-armv7
+            os: ubuntu-24.04
+            target: armv7-unknown-linux-gnueabihf
             check_fmt: false
     name: CI (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    env:
+      ARGBFY_TARGET: ${{ matrix.target }}
     steps:
-      - name: Checkout SHA-256 repository
+      - name: Install Git
         run: |
-          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git fetch --no-tags origin "${{ github.ref }}"
-          git checkout "${{ github.sha }}"
-      - name: Install Linux build dependencies
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # actions/checkout does not support SHA-256 repositories.
+      - name: Check out the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libudev-dev libhidapi-dev pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout --detach "$GITHUB_SHA"
+      - name: Install build and packaging tools
+        run: scripts/setup-package-container.sh "$ARGBFY_TARGET"
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
           components: rustfmt, clippy
       - name: Check formatting
         if: matrix.check_fmt
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets ${ARGBFY_TARGET:+--target "$ARGBFY_TARGET"} -- -D warnings
       - name: Run tests
-        run: cargo test --workspace
-      - name: Build release binaries
-        run: cargo build --release --workspace
-
-  # 32-bit ARM (Raspberry Pi OS armhf, Debian/Ubuntu armhf, Fedora armv7hl).
-  # GitHub arm64 runners cannot run AArch32 code, so this job cross-compiles on x86_64
-  # against armhf multiarch libraries and runs the tests under qemu-user.
-  linux-armv7:
-    name: CI (linux-armv7)
-    runs-on: ubuntu-24.04
-    env:
-      TARGET: armv7-unknown-linux-gnueabihf
-      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
-      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
-      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
-      AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
-      PKG_CONFIG_ALLOW_CROSS: "1"
-      PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
-      PKG_CONFIG_SYSROOT_DIR: /
-    steps:
-      - name: Checkout SHA-256 repository
-        run: |
-          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git fetch --no-tags origin "${{ github.ref }}"
-          git checkout "${{ github.sha }}"
-      - name: Install armhf cross toolchain and libraries
-        run: |
-          set -eux
-          # Limit the default Ubuntu mirrors to amd64 and add ports.ubuntu.com for armhf.
-          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
-          . /etc/os-release
-          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: armhf\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
-            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/ubuntu-ports-armhf.sources
-          sudo dpkg --add-architecture armhf
-          sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross pkg-config qemu-user \
-            libudev-dev:armhf libx11-dev:armhf libxkbcommon-dev:armhf libwayland-dev:armhf
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-unknown-linux-gnueabihf
-          components: clippy
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --target "$TARGET" -- -D warnings
-      - name: Run tests under qemu-arm
-        run: cargo test --workspace --target "$TARGET"
-      - name: Build release binaries
-        run: cargo build --release --workspace --target "$TARGET"
+        run: cargo test --locked --workspace ${ARGBFY_TARGET:+--target "$ARGBFY_TARGET"}
+      - name: Build the packages
+        run: scripts/package-release.sh
 
   windows:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: windows-x86_64
-            target: x86_64-pc-windows-msvc
+          - arch: x86_64
             run_tests: true
-          - name: windows-aarch64
-            target: aarch64-pc-windows-msvc
+          - arch: aarch64
             run_tests: false
           # 32-bit x86 runs natively on x64 Windows (WOW64), so the tests run too.
-          - name: windows-i686
-            target: i686-pc-windows-msvc
+          - arch: i686
             run_tests: true
-    name: CI (${{ matrix.name }})
-    runs-on: windows-latest
+    name: CI (windows-${{ matrix.arch }})
+    runs-on: windows-2025
+    env:
+      TARGET: ${{ matrix.arch }}-pc-windows-msvc
     steps:
-      - name: Checkout SHA-256 repository
-        shell: pwsh
+      # actions/checkout does not support SHA-256 repositories.
+      - name: Check out the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git fetch --no-tags origin "${{ github.ref }}"
-          git checkout "${{ github.sha }}"
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout --detach "$GITHUB_SHA"
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          targets: ${{ matrix.target }}
+          toolchain: stable
+          targets: ${{ matrix.arch }}-pc-windows-msvc
           components: clippy
       - name: Run Clippy
-        shell: pwsh
-        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --target "$TARGET" -- -D warnings
       - name: Run tests
         if: matrix.run_tests
+        run: cargo test --locked --workspace --target "$TARGET"
+      - name: Build the packages
         shell: pwsh
-        run: cargo test --workspace --target ${{ matrix.target }}
-      - name: Build release binaries
-        shell: pwsh
-        run: cargo build --release --workspace --target ${{ matrix.target }}
+        run: packaging\windows\package.ps1 -Arch ${{ matrix.arch }}

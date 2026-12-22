@@ -3,6 +3,9 @@ set -euo pipefail
 
 # Build and package Linux release artifacts (.tar.gz, .deb, .rpm, .AppImage) + SHA256SUMS.
 #
+# The programs must run with glibc 2.35. A build on a newer system needs a newer glibc, and
+# this script then stops. Use scripts/package-in-container.sh to build on Ubuntu 22.04.
+#
 # Usage: scripts/package-release.sh [VERSION]
 #
 # Environment:
@@ -13,9 +16,17 @@ set -euo pipefail
 #                       (for example "qemu-arm -L /usr/arm-linux-gnueabihf").
 #                       The script runs the built CLI once to make the udev rules.
 #   APPIMAGETOOL        Path to appimagetool. Empty means: find it on PATH, else skip the AppImage.
+#   APPIMAGE_RUNTIME    Path to the AppImage runtime for the target architecture.
+#                       Empty means: appimagetool downloads its default runtime.
+#   GLIBC_BASELINE      Highest glibc version that the programs can need. The default is 2.35.
 #   SKIP_BUILD=1        Use the binaries that are already built.
+if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+  echo "error: CARGO_BUILD_TARGET is set. Use ARGBFY_TARGET." >&2
+  exit 1
+fi
 VERSION="${1:-$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')}"
 OS="linux"
+GLIBC_BASELINE="${GLIBC_BASELINE:-2.35}"
 TARGET="${ARGBFY_TARGET:-}"
 if [ -n "${TARGET}" ]; then
   TARGET_ARCH="${TARGET%%-*}"
@@ -28,15 +39,14 @@ fi
 # ARCH is the asset token. It must agree with argbfy-core::updater::release_arch_token.
 case "${TARGET_ARCH}" in
   x86_64 | amd64)
-    ARCH="x86_64"; DEB_ARCH="amd64"; RPM_ARCH="x86_64"; APPIMAGE_ARCH="x86_64" ;;
+    ARCH="x86_64"; DEB_ARCH="amd64"; RPM_ARCH="x86_64"; APPIMAGE_ARCH="x86_64"; RPM_ISA="()(64bit)" ;;
   aarch64 | arm64)
-    ARCH="aarch64"; DEB_ARCH="arm64"; RPM_ARCH="aarch64"; APPIMAGE_ARCH="aarch64" ;;
+    ARCH="aarch64"; DEB_ARCH="arm64"; RPM_ARCH="aarch64"; APPIMAGE_ARCH="aarch64"; RPM_ISA="()(64bit)" ;;
   armv7 | armv7l | armv7hl | armhf)
-    ARCH="armv7"; DEB_ARCH="armhf"; RPM_ARCH="armv7hl"; APPIMAGE_ARCH="armhf" ;;
-  i686 | i586 | i386 | x86)
-    ARCH="i686"; DEB_ARCH="i386"; RPM_ARCH="i686"; APPIMAGE_ARCH="i686" ;;
+    ARCH="armv7"; DEB_ARCH="armhf"; RPM_ARCH="armv7hl"; APPIMAGE_ARCH="armhf"; RPM_ISA="" ;;
   *)
-    ARCH="${TARGET_ARCH}"; DEB_ARCH="${TARGET_ARCH}"; RPM_ARCH="${TARGET_ARCH}"; APPIMAGE_ARCH="${TARGET_ARCH}" ;;
+    echo "error: no Linux package exists for ${TARGET_ARCH}." >&2
+    exit 1 ;;
 esac
 
 OUT_DIR="dist/release"
@@ -45,9 +55,9 @@ ARCHIVE="argbfy-${OS}-${ARCH}.tar.gz"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   if [ -n "${TARGET}" ]; then
-    cargo build --release --workspace --target "${TARGET}"
+    cargo build --locked --release --workspace --target "${TARGET}"
   else
-    cargo build --release --workspace
+    cargo build --locked --release --workspace
   fi
 fi
 
@@ -58,12 +68,30 @@ for bin in argbfy argbfy-gui; do
   fi
 done
 
+# Stop when a program needs a newer glibc than the baseline. The loader ignores weak versions.
+check_glibc() {
+  local required
+  required="$(LC_ALL=C readelf -VW "$1" | grep -v WEAK \
+    | sed -nE 's/.*Name: GLIBC_ABI_DT_RELR .*/2.36/p; s/.*Name: GLIBC_([0-9.]+) .*/\1/p' | sort -Vu | tail -n 1)"
+  if [ -z "${required}" ]; then
+    echo "error: readelf found no glibc version in $1." >&2
+    exit 1
+  fi
+  if [ "$(printf '%s\n' "${required}" "${GLIBC_BASELINE}" | sort -V | tail -n 1)" != "${GLIBC_BASELINE}" ]; then
+    echo "error: $1 needs glibc ${required}. The highest permitted version is ${GLIBC_BASELINE}." >&2
+    exit 1
+  fi
+  echo "$1 needs glibc ${required}."
+}
+check_glibc "${BIN_DIR}/argbfy"
+check_glibc "${BIN_DIR}/argbfy-gui"
+
 rm -rf "${STAGE_DIR}"
 mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 cp "${BIN_DIR}/argbfy" "${STAGE_DIR}/argbfy"
 cp "${BIN_DIR}/argbfy-gui" "${STAGE_DIR}/argbfy-gui"
-cp README.md "${STAGE_DIR}/"
-if [ -f LICENSE ]; then cp LICENSE "${STAGE_DIR}/"; fi
+# The programs contain the DejaVu fonts. The font license must be in each package.
+cp README.md LICENSE assets/fonts/LICENSE-DejaVu.txt "${STAGE_DIR}/"
 
 # 1. Portable .tar.gz
 (
@@ -77,6 +105,13 @@ SYSTEMD_FILE="${STAGE_DIR}/argbfy.service"
 DESKTOP_FILE="${STAGE_DIR}/argbfy.desktop"
 # shellcheck disable=SC2086 # BIN_RUNNER is a command prefix with arguments.
 ${BIN_RUNNER:-} "${BIN_DIR}/argbfy" udev > "${UDEV_FILE}"
+# Trigger only the subsystems that the rules use.
+UDEV_TRIGGER="udevadm trigger$(sed -nE 's/^SUBSYSTEM=="([^"]+)".*/\1/p' "${UDEV_FILE}" | sort -u \
+  | sed 's/^/ --subsystem-match=/' | tr -d '\n')"
+if [ "${UDEV_TRIGGER}" = "udevadm trigger" ]; then
+  echo "error: ${UDEV_FILE} contains no SUBSYSTEM rule." >&2
+  exit 1
+fi
 cat > "${SYSTEMD_FILE}" <<EOF
 [Unit]
 Description=ARGBfy RGB/ARGB Hardware Controller Daemon
@@ -130,6 +165,12 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   install -Dm644 assets/icons/argbfy-128.png "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps/argbfy.png"
   install -Dm644 assets/icons/argbfy-256.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/argbfy.png"
   install -Dm644 assets/icons/argbfy.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/argbfy.svg"
+  {
+    cat LICENSE
+    printf '\nThe programs contain the DejaVu fonts. This license applies to the fonts:\n\n'
+    cat assets/fonts/LICENSE-DejaVu.txt
+  } | install -Dm644 /dev/stdin "${DEB_ROOT}/usr/share/doc/argbfy/copyright"
+  # The GUI loads the graphics libraries at run time. The CLI and the daemon do not need them.
   cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: argbfy
 Version: ${VERSION}
@@ -138,6 +179,8 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Jahanzaib Durrani <me@jahanzaibdurrani.com>
 Homepage: https://github.com/jahkd/ARGBfy
+Depends: libc6 (>= ${GLIBC_BASELINE}), libgcc-s1, libudev1
+Recommends: libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Description: Standalone multi-vendor RGB/ARGB hardware controller
  Control ASUS Aura, Corsair, NZXT, MSI, Gigabyte, Lian Li, Cooler Master,
  Razer, and WLED RGB/ARGB hardware with perceptual luminosity and profiles.
@@ -147,17 +190,32 @@ EOF
 set -e
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true
-  udevadm trigger || true
+  ${UDEV_TRIGGER} || true
 fi
 EOF
-  chmod 755 "${DEB_ROOT}/DEBIAN/postinst"
-  dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${OUT_DIR}/argbfy_${VERSION}_${DEB_ARCH}.deb"
+  cat > "${DEB_ROOT}/DEBIAN/postrm" <<EOF
+#!/bin/sh
+set -e
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+fi
+EOF
+  chmod 755 "${DEB_ROOT}/DEBIAN/postinst" "${DEB_ROOT}/DEBIAN/postrm"
+  # The dpkg-deb of Ubuntu uses zstd by default. Older Debian versions cannot read it.
+  dpkg-deb -Zxz --build --root-owner-group "${DEB_ROOT}" "${OUT_DIR}/argbfy_${VERSION}_${DEB_ARCH}.deb"
 fi
 
 # 3. RPM package
 if command -v rpmbuild >/dev/null 2>&1; then
   RPM_TOP="${PWD}/${STAGE_DIR}/rpmbuild"
   mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+  # rpm finds the linked libraries. It cannot find the libraries that the GUI loads at run time.
+  # The library names are the same on Fedora and openSUSE. The package names are not.
+  RPM_RECOMMENDS=""
+  for lib in libEGL.so.1 libGL.so.1 libwayland-client.so.0 libwayland-egl.so.1 libX11.so.6 \
+    libX11-xcb.so.1 libxcb.so.1 libXcursor.so.1 libXi.so.6 libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+    RPM_RECOMMENDS+="Recommends:     ${lib}${RPM_ISA}"$'\n'
+  done
   cat > "${RPM_TOP}/SPECS/argbfy.spec" <<EOF
 Name:           argbfy
 Version:        ${VERSION}
@@ -165,8 +223,8 @@ Release:        1
 Summary:        Standalone multi-vendor RGB/ARGB hardware controller
 License:        MIT
 URL:            https://github.com/jahkd/ARGBfy
-AutoReqProv:    no
-
+AutoProv:       no
+${RPM_RECOMMENDS}
 %description
 Standalone multi-vendor RGB/ARGB hardware controller with perceptual luminosity control and profiles.
 
@@ -182,8 +240,13 @@ install -Dm644 ${PWD}/assets/icons/argbfy-64.png %{buildroot}/usr/share/icons/hi
 install -Dm644 ${PWD}/assets/icons/argbfy-128.png %{buildroot}/usr/share/icons/hicolor/128x128/apps/argbfy.png
 install -Dm644 ${PWD}/assets/icons/argbfy-256.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/argbfy.png
 install -Dm644 ${PWD}/assets/icons/argbfy.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/argbfy.svg
+install -Dm644 ${PWD}/LICENSE %{buildroot}/usr/share/licenses/argbfy/LICENSE
+install -Dm644 ${PWD}/assets/fonts/LICENSE-DejaVu.txt %{buildroot}/usr/share/licenses/argbfy/LICENSE-DejaVu.txt
 
 %files
+%dir /usr/share/licenses/argbfy
+%license /usr/share/licenses/argbfy/LICENSE
+%license /usr/share/licenses/argbfy/LICENSE-DejaVu.txt
 /usr/bin/argbfy
 /usr/bin/argbfy-gui
 /usr/lib/udev/rules.d/60-argbfy.rules
@@ -199,7 +262,12 @@ install -Dm644 ${PWD}/assets/icons/argbfy.svg %{buildroot}/usr/share/icons/hicol
 %post
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true
-  udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev || true
+  ${UDEV_TRIGGER} || true
+fi
+
+%postun
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
 fi
 EOF
   # The host strip and debuginfo tools cannot read binaries of a different architecture.
@@ -218,6 +286,8 @@ if [ -n "${APPIMAGETOOL}" ]; then
   install -Dm755 "${BIN_DIR}/argbfy" "${APPDIR}/usr/bin/argbfy"
   install -Dm755 "${BIN_DIR}/argbfy-gui" "${APPDIR}/usr/bin/argbfy-gui"
   install -Dm644 assets/icons/argbfy-256.png "${APPDIR}/argbfy.png"
+  install -Dm644 LICENSE "${APPDIR}/usr/share/doc/argbfy/LICENSE"
+  install -Dm644 assets/fonts/LICENSE-DejaVu.txt "${APPDIR}/usr/share/doc/argbfy/LICENSE-DejaVu.txt"
   ln -sf argbfy.png "${APPDIR}/.DirIcon"
   cat > "${APPDIR}/argbfy.desktop" <<EOF
 [Desktop Entry]
@@ -244,14 +314,8 @@ fi
 EOF
   chmod 755 "${APPDIR}/AppRun"
   APPIMAGE_OUT="${OUT_DIR}/argbfy-${VERSION}-linux-${ARCH}.AppImage"
-  if ! ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL}" --appimage-extract-and-run "${APPDIR}" "${APPIMAGE_OUT}"; then
-    if [ "${APPIMAGE_OPTIONAL:-0}" = "1" ]; then
-      echo "warning: appimagetool failed for ${APPIMAGE_ARCH}. The release has no AppImage for ${ARCH}." >&2
-      rm -f "${APPIMAGE_OUT}"
-    else
-      exit 1
-    fi
-  fi
+  ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL}" --appimage-extract-and-run \
+    ${APPIMAGE_RUNTIME:+--runtime-file "${APPIMAGE_RUNTIME}"} "${APPDIR}" "${APPIMAGE_OUT}"
 fi
 
 rm -rf "${STAGE_DIR}"
@@ -264,10 +328,9 @@ rm -rf "${STAGE_DIR}"
     [ -f "$f" ] || continue
     sha256sum "$f" > "${f}.sha256"
   done
-  sha256sum argbfy-*.tar.gz argbfy_*.deb argbfy-*.rpm argbfy-*.AppImage 2>/dev/null | sort -k2 > SHA256SUMS.txt || true
-  cp SHA256SUMS.txt SHA256SUMS
+  cat ./*.sha256 | sort -k2 > SHA256SUMS
 )
 
 echo "Packaged Linux release artifacts in ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"
-cat "${OUT_DIR}/SHA256SUMS.txt"
+cat "${OUT_DIR}/SHA256SUMS"
