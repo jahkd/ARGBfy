@@ -297,6 +297,41 @@ impl Daemon {
         )
     }
 
+    /// Send a profile that a client changed on disk to the controllers that show
+    /// it. The other controllers keep their lighting.
+    fn profile_changed(&mut self, profile: &str) -> DaemonResponse {
+        let users = self
+            .actions
+            .devices_with_profile(&lock(&self.ctrls), profile);
+        if users.is_empty() {
+            return ok(
+                format!("No controller shows profile '{profile}' now. Apply it to see the change."),
+                Vec::new(),
+            );
+        }
+        self.animator.stop();
+        let replay = {
+            let mut ctrls = lock(&self.ctrls);
+            let replay = self.actions.replay(&mut ctrls, |i| users.contains(&i));
+            self.note_results(&ctrls, &replay.succeeded, &replay.failed);
+            replay
+        };
+        self.reconcile();
+        let warnings = self.useful_warnings(replay.warnings);
+        if replay.succeeded.is_empty() {
+            return DaemonResponse::Error {
+                message: warnings.join("; "),
+            };
+        }
+        ok(
+            format!(
+                "Sent the changed profile '{profile}' to {} device(s)",
+                replay.succeeded.len()
+            ),
+            warnings,
+        )
+    }
+
     /// Build the controller list again and send all lighting again.
     fn redetect(&mut self) -> Result<Replay, String> {
         self.animator.stop();
@@ -403,6 +438,10 @@ impl Daemon {
             }
         }
 
+        if let DaemonRequest::ProfileChanged { profile } = &req {
+            return (self.profile_changed(profile), WatchUpdate::Keep);
+        }
+
         self.animator.stop();
         let mut watch = WatchUpdate::Keep;
         let mut resp = match req {
@@ -419,6 +458,7 @@ impl Daemon {
             DaemonRequest::ApplyGradient {
                 palette,
                 cycle_leds,
+                animate,
                 luminosity,
                 curve,
                 device,
@@ -427,6 +467,7 @@ impl Daemon {
                 let lighting = Lighting::Gradient {
                     palette,
                     cycle_leds,
+                    animate,
                 };
                 self.apply(lighting, Some(luminosity), curve, device, zone)
             }
@@ -489,8 +530,11 @@ impl Daemon {
                 }
             }
             DaemonRequest::Shutdown => return (ok("The daemon stops now.", Vec::new()), watch),
-            // `StatusView::answer` handles these requests.
-            DaemonRequest::Ping | DaemonRequest::List | DaemonRequest::Status => ok("", Vec::new()),
+            // The code above handles these requests.
+            DaemonRequest::Ping
+            | DaemonRequest::List
+            | DaemonRequest::Status
+            | DaemonRequest::ProfileChanged { .. } => ok("", Vec::new()),
         };
         self.reconcile();
         if let DaemonResponse::Ok { warnings, .. } = &mut resp {
@@ -1189,5 +1233,106 @@ mod tests {
             size + 5
         );
         t.ok(color(RED, None, None));
+    }
+
+    fn gradient(animate: bool, luminosity: u8, zone: Option<usize>) -> DaemonRequest {
+        DaemonRequest::ApplyGradient {
+            palette: vec![RED, BLUE],
+            cycle_leds: 12,
+            animate,
+            luminosity,
+            curve: LINEAR,
+            device: Some(0),
+            zone,
+        }
+    }
+
+    #[test]
+    fn animated_gradient_moves_and_a_still_gradient_does_not() {
+        let a = MockCtrl::usb("A");
+        let log = log_of(&a);
+        let mut t = Bench::new("grad", vec![a]);
+        t.ok(gradient(false, 100, None));
+        assert!(!t.daemon.animator.is_running());
+        t.ok(gradient(true, 0, None));
+        assert!(!t.daemon.animator.is_running(), "0% is off");
+        log.take();
+
+        t.ok(gradient(true, 100, None));
+        assert!(t.daemon.animator.is_running());
+        let end = Instant::now() + Duration::from_secs(10);
+        while log.calls() < 4 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut frames = log.take();
+        assert!(frames.len() >= 4, "{frames:?}");
+        // The animation starts with no jump. The first frame can be some
+        // milliseconds late.
+        let (Call::Leds(0, still), Call::Leds(0, first)) = (&frames[0], &frames[1]) else {
+            panic!("{frames:?}");
+        };
+        for (a, b) in still.iter().zip(first) {
+            assert!(a.r.abs_diff(b.r) <= 40, "{still:?} {first:?}");
+        }
+        frames.dedup();
+        assert!(frames.len() >= 3, "{frames:?}");
+
+        // The slider dims the running animation, and does not restart it.
+        let (message, _) = t.ok(luminosity(50));
+        assert!(message.contains("software dimming"), "{message}");
+        t.ok(gradient(false, 100, None));
+        assert!(!t.daemon.animator.is_running());
+    }
+
+    #[test]
+    fn animated_gradient_on_one_zone_keeps_the_other_zone() {
+        let mut t = Bench::new("grad-zone", vec![MockCtrl::usb("A").zones(2)]);
+        t.ok(color(RED, None, None));
+        t.ok(gradient(true, 100, Some(1)));
+        let plan = t.daemon.actions.animation_plan(&lock(&t.daemon.ctrls));
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].zones, vec![1]);
+        assert!(!plan.complete);
+    }
+
+    #[test]
+    fn changed_profile_goes_only_to_the_controllers_that_show_it() {
+        let (a, b) = (MockCtrl::usb("A"), MockCtrl::usb("B"));
+        let (log_a, log_b) = (log_of(&a), log_of(&b));
+        let mut t = Bench::new("changed", vec![a, b]);
+        t.ok(color(RED, Some(1), None));
+        t.ok(profile("Pure White", Some(0)));
+        log_a.take();
+        log_b.take();
+        let changed = |name: &str| DaemonRequest::ProfileChanged {
+            profile: name.into(),
+        };
+        t.ok(changed("pure white"));
+        assert_eq!(log_a.take(), vec![leds(0, Rgb::WHITE)]);
+        assert_eq!(log_b.calls(), 0);
+        assert_eq!(t.daemon.active_profile.as_deref(), Some("Pure White"));
+
+        t.ok(changed("sunset"));
+        assert_eq!(log_a.calls() + log_b.calls(), 0, "no controller shows it");
+    }
+
+    #[test]
+    fn changed_profile_that_is_not_in_use_keeps_the_animation() {
+        let mut t = Bench::new("changed-anim", vec![MockCtrl::usb("A")]);
+        t.ok(profile("Candle Flicker", None));
+        let before = t
+            .daemon
+            .animator
+            .generation()
+            .load(std::sync::atomic::Ordering::SeqCst);
+        t.ok(DaemonRequest::ProfileChanged {
+            profile: "sunset".into(),
+        });
+        let after = t
+            .daemon
+            .animator
+            .generation()
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(before, after);
     }
 }

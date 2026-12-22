@@ -209,11 +209,16 @@ enum DirectAction {
     Gradient {
         palette: Vec<Rgb>,
         cycle_leds: usize,
+        animate: bool,
     },
     Mode {
         mode: String,
         color: Option<Rgb>,
     },
+}
+
+fn needs_daemon(name: &str) -> String {
+    format!("'{name}' is a software effect. It does not move without the daemon.")
 }
 
 /// Last command issued by this process while in direct (no daemon) mode.
@@ -538,7 +543,7 @@ impl Backend {
             .find_profile(profile)
             .ok_or_else(|| format!("profile '{profile}' not found"))?;
         let device = self.device_ref(target);
-        let mut software = false;
+        let mut software = matches!(prof.effect, ProfileEffect::Gradient { animate: true, .. });
         let mut warnings = self.each_direct(target, &mut |c| {
             if let ProfileEffect::HardwareMode { mode, .. } = &prof.effect {
                 software |= c.find_mode(mode).is_none() && is_renderable(mode);
@@ -549,10 +554,7 @@ impl Backend {
             }
         })?;
         if software && luminosity.unwrap_or(prof.luminosity) > 0 {
-            warnings.push(format!(
-                "'{}' is a software effect. It does not move without the daemon.",
-                prof.name
-            ));
+            warnings.push(needs_daemon(&prof.name));
         }
         self.direct_active = Some(prof.name.clone());
         // Dark Zero turns LEDs off without resetting the user's luminosity.
@@ -564,6 +566,23 @@ impl Backend {
         Ok(Outcome {
             message: format!("Applied profile '{}'", prof.name),
             warnings,
+        })
+    }
+
+    /// Tell the daemon that the window changed a saved profile. Without the
+    /// daemon, the LEDs already show the first frame of the gradient.
+    pub fn profile_changed(&mut self, name: &str) -> Result<Outcome, String> {
+        if self.route()? == Route::Daemon {
+            return self.request(&DaemonRequest::ProfileChanged {
+                profile: name.to_string(),
+            });
+        }
+        let animated = self
+            .find_profile(name)
+            .is_some_and(|p| matches!(p.effect, ProfileEffect::Gradient { animate: true, .. }));
+        Ok(Outcome {
+            message: format!("Saved profile '{name}'"),
+            warnings: animated.then(|| needs_daemon(name)).into_iter().collect(),
         })
     }
 
@@ -618,6 +637,7 @@ impl Backend {
         &mut self,
         palette: &[Rgb],
         cycle_leds: usize,
+        animate: bool,
         luminosity: u8,
         curve: LuminosityCurve,
         target: Target,
@@ -629,12 +649,15 @@ impl Backend {
             Route::Daemon => self.request(&DaemonRequest::ApplyGradient {
                 palette: palette.to_vec(),
                 cycle_leds,
+                animate,
                 luminosity,
                 curve,
                 device: target.device(),
                 zone: target.zone(),
             }),
-            Route::Direct => self.direct_gradient(palette, cycle_leds, luminosity, curve, target),
+            Route::Direct => {
+                self.direct_gradient(palette, cycle_leds, animate, luminosity, curve, target)
+            }
         }
     }
 
@@ -642,6 +665,7 @@ impl Backend {
         &mut self,
         palette: &[Rgb],
         cycle_leds: usize,
+        animate: bool,
         luminosity: u8,
         curve: LuminosityCurve,
         target: Target,
@@ -654,20 +678,25 @@ impl Backend {
             effect: ProfileEffect::Gradient {
                 palette: palette.to_vec(),
                 cycle_leds,
+                animate,
             },
             luminosity: 100,
         };
         let device = self.device_ref(target);
-        let warnings = self.each_direct(target, &mut |c| match target.zone() {
+        let mut warnings = self.each_direct(target, &mut |c| match target.zone() {
             Some(z) => apply_zone_gradient(c, z, &scaled, cycle_leds).map(|()| None),
             None => prof.apply(c, Some(luminosity), curve),
         })?;
+        if animate && luminosity > 0 {
+            warnings.push(needs_daemon(&prof.name));
+        }
         self.direct_active = Some(prof.name);
         self.direct_luminosity = luminosity.min(100);
         self.remember(
             DirectAction::Gradient {
                 palette: palette.to_vec(),
                 cycle_leds,
+                animate,
             },
             target,
             device,
@@ -783,7 +812,8 @@ impl Backend {
             DirectAction::Gradient {
                 palette,
                 cycle_leds,
-            } => self.direct_gradient(&palette, cycle_leds, lum, curve, target),
+                animate,
+            } => self.direct_gradient(&palette, cycle_leds, animate, lum, curve, target),
             DirectAction::Mode { mode, color } => self.direct_mode(&mode, color, Some(lum), target),
         }?;
         self.direct_luminosity = lum;
@@ -1099,7 +1129,7 @@ mod tests {
             none
         );
         assert_eq!(
-            b.apply_gradient(&[RED], 4, 100, LINEAR, Target::All)
+            b.apply_gradient(&[RED], 4, false, 100, LINEAR, Target::All)
                 .unwrap_err(),
             none
         );
@@ -1195,5 +1225,31 @@ mod tests {
         let moved = info("S", "/dev/hidraw9");
         let r = DeviceRef::new(&[&s, &b], 0).unwrap();
         assert_eq!(r.find(&[&b, &moved]), Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn animated_gradient_without_the_daemon_gives_a_warning() {
+        let dir = temp_dir("grad");
+        let bench = Bench::new(&[("A", "/dev/hidraw1")]);
+        let mut b = backend(&dir, &bench);
+        let palette = [Rgb::WHITE, Rgb::BLACK];
+        let mut warns = |animate| {
+            let out = b.apply_gradient(&palette, 12, animate, 100, LINEAR, Target::All);
+            let warnings = out.unwrap().warnings;
+            warnings.iter().any(|w| w.contains("without the daemon"))
+        };
+        assert!(!warns(false));
+        assert!(warns(true));
+
+        argbfy_core::profile::set_gradient_animation_in(&dir.join("profiles"), "sunset", true)
+            .unwrap();
+        let out = b.apply_profile("sunset", Some(100), LINEAR, Target::All);
+        assert!(out.unwrap().warnings[0].contains("without the daemon"));
+        bench.take_writes();
+        let out = b.profile_changed("sunset").unwrap();
+        assert!(out.warnings[0].contains("without the daemon"), "{out:?}");
+        assert!(bench.take_writes().is_empty(), "the first frame is equal");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

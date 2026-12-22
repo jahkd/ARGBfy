@@ -56,7 +56,9 @@ pub fn decode_argb32(png_bytes: &[u8]) -> Option<Icon> {
 
 #[cfg(target_os = "linux")]
 pub fn tray_pixmaps() -> Vec<Icon> {
-    TRAY_PNGS.iter().filter_map(|p| decode_argb32(p)).collect()
+    static ICONS: std::sync::LazyLock<Vec<Icon>> =
+        std::sync::LazyLock::new(|| TRAY_PNGS.iter().filter_map(|p| decode_argb32(p)).collect());
+    ICONS.clone()
 }
 
 /// RGBA pixels of the 256x256 app icon for the window icon.

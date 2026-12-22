@@ -6,6 +6,7 @@ use crate::config::AppConfig;
 use crate::controller::{ControllerError, Result, RgbController};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Display groups for built-in and user profiles, in display order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
@@ -109,11 +110,14 @@ impl<'de> Deserialize<'de> for ProfileCategory {
 pub enum ProfileEffect {
     /// Solid color pushed to every LED in Direct mode.
     Solid { color: Rgb },
-    /// Smooth cyclic gradient across palette pushed in Direct mode.
+    /// Smooth cyclic gradient across palette pushed in Direct mode. With
+    /// `animate`, the daemon moves the pattern along the LEDs.
     Gradient {
         palette: Vec<Rgb>,
         #[serde(default = "default_cycle_leds")]
         cycle_leds: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        animate: bool,
     },
     /// Native controller hardware effect (e.g. Rainbow, Spectrum Cycle, Breathing).
     HardwareMode {
@@ -165,9 +169,11 @@ impl Profile {
             ProfileEffect::Gradient {
                 palette,
                 cycle_leds,
+                animate,
             } => ProfileEffect::Gradient {
                 palette: scale_colors(palette, pct, curve),
                 cycle_leds: *cycle_leds,
+                animate: *animate,
             },
             ProfileEffect::HardwareMode { mode, color } => ProfileEffect::HardwareMode {
                 mode: mode.clone(),
@@ -208,6 +214,7 @@ impl Profile {
             ProfileEffect::Gradient {
                 palette,
                 cycle_leds,
+                ..
             } => {
                 let scaled_palette = scale_colors(palette, effective_lum, curve);
                 let zone_counts: Vec<usize> = ctrl.zones().iter().map(|z| z.leds_count).collect();
@@ -346,6 +353,7 @@ impl Profile {
             ProfileEffect::Gradient {
                 palette,
                 cycle_leds,
+                ..
             } => {
                 let scaled = scale_colors(palette, effective_lum, curve);
                 apply_zone_gradient(ctrl, zone_idx, &scaled, *cycle_leds)?;
@@ -449,7 +457,7 @@ pub fn delete_profile(name: &str) -> Result<bool> {
 
 /// True if the profile name matches one of the built-in presets.
 pub fn is_builtin(name: &str) -> bool {
-    builtin_profiles()
+    BUILTINS
         .iter()
         .any(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
@@ -458,8 +466,16 @@ fn hex(s: &str) -> Rgb {
     s.parse().expect("valid built-in hex color")
 }
 
+/// The built-in presets. ARGBfy makes this list one time only, because it reads
+/// the list for each profile file.
+static BUILTINS: LazyLock<Vec<Profile>> = LazyLock::new(make_builtins);
+
 /// All built-in ARGBfy presets, ordered by category.
 pub fn builtin_profiles() -> Vec<Profile> {
+    BUILTINS.clone()
+}
+
+fn make_builtins() -> Vec<Profile> {
     vec![
         // Essentials
         Profile {
@@ -726,6 +742,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#8FBCBB"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -741,6 +758,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#14213D"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -751,6 +769,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#2E3440"), hex("#6B7A8F"), hex("#B8C4D6")],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -761,6 +780,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#FF9E4A"), hex("#FFC98B"), hex("#FFE7C2")],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -777,6 +797,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FF006E"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -792,6 +813,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FF5F1F"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -807,6 +829,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#05FFA1"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -822,6 +845,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#00CC33"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -837,6 +861,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#6272A4"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -852,6 +877,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#7DCFFF"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -867,6 +893,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#00E5FF"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -886,6 +913,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#FF3CAC"), hex("#2BD2FF"), hex("#784BA0")],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -896,6 +924,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#B6FF00"), hex("#FFF000"), hex("#FF00C8")],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -906,6 +935,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#FF2079"), hex("#1C1CFF")],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -923,6 +953,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#750787"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -938,6 +969,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#F5A9B8"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -948,6 +980,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
             effect: ProfileEffect::Gradient {
                 palette: vec![hex("#D60270"), hex("#9B4F96"), hex("#0038A8")],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -964,6 +997,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#00E5A0"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -979,6 +1013,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#6A0DAD"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -994,6 +1029,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#003B99"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1009,6 +1045,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#CC1100"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1024,6 +1061,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#2E5E2A"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1039,6 +1077,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#BFE9FF"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1054,6 +1093,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#F7B7C8"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1069,6 +1109,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#9AD0EC"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1084,6 +1125,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#2B1055"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1099,6 +1141,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#001233"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1114,6 +1157,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#2D6A4F"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1129,6 +1173,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FF6FD8"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1144,6 +1189,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#FFC400"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1159,6 +1205,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
                     hex("#A0522D"),
                 ],
                 cycle_leds: PATTERN_LEDS,
+                animate: false,
             },
             luminosity: 100,
         },
@@ -1381,10 +1428,46 @@ pub fn save_profile_to(dir: &Path, profile: &Profile) -> Result<PathBuf> {
     let safe = validate_profile_name(&profile.name)?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{safe}.json"));
+    write_profile_file(&path, profile)?;
+    Ok(path)
+}
+
+fn write_profile_file(path: &Path, profile: &Profile) -> Result<()> {
     let json = serde_json::to_string_pretty(profile)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&path, json)?;
-    Ok(path)
+    Ok(std::fs::write(path, json)?)
+}
+
+/// Turn the animation of a gradient profile on or off, and save the profile.
+/// Returns the saved profile.
+pub fn set_gradient_animation_in(
+    dir: &Path,
+    name: &str,
+    on: bool,
+) -> std::result::Result<Profile, String> {
+    let mut profile =
+        find_profile_in(dir, name).ok_or_else(|| format!("profile '{}' not found", name.trim()))?;
+    let ProfileEffect::Gradient { animate, .. } = &mut profile.effect else {
+        return Err(format!(
+            "'{}' is not a gradient. Only gradients have this setting.",
+            profile.name
+        ));
+    };
+    *animate = on;
+    // The name of the file can be different from the name of the profile.
+    let own_file = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .find(|path| read_profile_file(path).is_some_and(|p| p.name == profile.name));
+    let written = match own_file {
+        Some(path) => write_profile_file(&path, &profile),
+        None => save_profile_to(dir, &profile).map(|_| ()),
+    };
+    written.map_err(|e| e.to_string())?;
+    Ok(profile)
 }
 
 /// Install missing built-in profiles into ~/.config/argbfy/profiles/ and backfill categories.
@@ -1418,8 +1501,8 @@ pub fn init_profiles_in(
 }
 
 fn builtin_category(name: &str) -> Option<ProfileCategory> {
-    builtin_profiles()
-        .into_iter()
+    BUILTINS
+        .iter()
         .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
         .map(|p| p.category)
 }
@@ -1508,6 +1591,7 @@ fn has_old_gradient_length(path: &Path, preset: &Profile) -> bool {
             ProfileEffect::Gradient {
                 palette: old,
                 cycle_leds,
+                ..
             },
             ProfileEffect::Gradient { palette: new, .. },
         ) => old == new && (14..=24).contains(cycle_leds) && saved.luminosity == preset.luminosity,
@@ -1518,10 +1602,10 @@ fn has_old_gradient_length(path: &Path, preset: &Profile) -> bool {
 pub fn sync_builtin_profiles_in(dir: &Path) -> Result<usize> {
     std::fs::create_dir_all(dir)?;
     let mut changed = 0usize;
-    for preset in builtin_profiles() {
+    for preset in BUILTINS.iter() {
         let target = dir.join(format!("{}.json", preset.name));
-        if !target.exists() || has_old_gradient_length(&target, &preset) {
-            save_profile_to(dir, &preset)?;
+        if !target.exists() || has_old_gradient_length(&target, preset) {
+            save_profile_to(dir, preset)?;
             changed += 1;
         }
     }
@@ -1578,12 +1662,12 @@ pub fn list_profiles_in(dir: &Path) -> Vec<Profile> {
             }
         }
     }
-    for preset in builtin_profiles() {
+    for preset in BUILTINS.iter() {
         if !profiles
             .iter()
             .any(|p| p.name.eq_ignore_ascii_case(&preset.name))
         {
-            profiles.push(preset);
+            profiles.push(preset.clone());
         }
     }
     sort_profiles(&mut profiles);
@@ -1743,6 +1827,7 @@ mod tests {
                 ProfileEffect::Gradient {
                     palette,
                     cycle_leds,
+                    ..
                 } => {
                     assert!(palette.len() >= 2, "{}: gradient needs 2+ stops", p.name);
                     assert!(*cycle_leds > 0, "{}: cycle_leds must be > 0", p.name);
@@ -2243,5 +2328,71 @@ mod tests {
         assert_eq!(length("Ember"), 60);
         assert_eq!(length("Galaxy"), 22);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn animates(p: &Profile) -> bool {
+        matches!(&p.effect, ProfileEffect::Gradient { animate: true, .. })
+    }
+
+    #[test]
+    fn gradient_file_without_the_animate_field_stays_still() {
+        let raw = r##"{"name":"g","description":"","effect":{"kind":"gradient","palette":[{"r":255,"g":0,"b":0},{"r":0,"g":0,"b":255}],"cycle_leds":12}}"##;
+        let p: Profile = serde_json::from_str(raw).unwrap();
+        assert!(!animates(&p));
+        // A still gradient has the same file format as in older versions.
+        assert!(!serde_json::to_string(&p).unwrap().contains("animate"));
+    }
+
+    #[test]
+    fn animation_setting_is_saved_for_each_builtin_gradient() {
+        let dir = temp_dir("animate");
+        for preset in builtin_profiles() {
+            let result = set_gradient_animation_in(&dir, &preset.name, true);
+            if !matches!(preset.effect, ProfileEffect::Gradient { .. }) {
+                assert!(result.is_err(), "{}", preset.name);
+                assert!(!dir.join(format!("{}.json", preset.name)).exists());
+                continue;
+            }
+            result.unwrap();
+            assert!(animates(&find_profile_in(&dir, &preset.name).unwrap()));
+        }
+        // The daemon does this at each start. It must keep the setting.
+        sync_builtin_profiles_in(&dir).unwrap();
+        for preset in builtin_profiles() {
+            let saved = find_profile_in(&dir, &preset.name).unwrap();
+            let gradient = matches!(preset.effect, ProfileEffect::Gradient { .. });
+            assert_eq!(animates(&saved), gradient, "{}", preset.name);
+            if gradient {
+                let off = set_gradient_animation_in(&dir, &preset.name, false).unwrap();
+                assert_eq!(off, preset, "only the setting changes");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animation_setting_changes_the_file_that_holds_the_profile() {
+        let dir = temp_dir("animate-file");
+        let mut mine = builtin_profiles()
+            .into_iter()
+            .find(|p| matches!(p.effect, ProfileEffect::Gradient { .. }))
+            .unwrap();
+        mine.name = "My Desk".into();
+        let raw = serde_json::to_string(&mine).unwrap();
+        std::fs::write(dir.join("renamed.json"), raw).unwrap();
+        set_gradient_animation_in(&dir, " my desk ", true).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(animates(&find_profile_in(&dir, "My Desk").unwrap()));
+        assert!(set_gradient_animation_in(&dir, "../absent", true).is_err());
+        assert!(set_gradient_animation_in(&dir, "absent", true).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scaled_copy_keeps_the_animation() {
+        let dir = temp_dir("animate-scaled");
+        let p = set_gradient_animation_in(&dir, "sunset", true).unwrap();
+        assert!(animates(&p.scaled(40, LuminosityCurve::Linear, None)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

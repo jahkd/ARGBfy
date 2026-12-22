@@ -9,10 +9,10 @@ use argbfy_core::profile::{group_profiles, list_profiles, Profile};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{MenuItem, Tray};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 const LUMINOSITY_STEPS: &[(u8, &str)] = &[
     (100, "100%"),
@@ -23,53 +23,95 @@ const LUMINOSITY_STEPS: &[(u8, &str)] = &[
     (0, "0% (Off)"),
 ];
 
-pub struct ArgbfyTray {
-    /// Requests can block for seconds, so the menu never does them itself.
-    worker: Worker,
+/// What the icon and its menu show.
+#[derive(Debug, Clone, PartialEq)]
+struct View {
     profiles: Vec<Profile>,
     active_profile: Option<String>,
     luminosity: u8,
-    /// Sequence number of the newest luminosity command.
-    luminosity_seq: u64,
     devices: usize,
     busy: bool,
 }
 
+impl View {
+    fn new(status: Status, profiles: Vec<Profile>) -> Self {
+        Self {
+            profiles,
+            active_profile: status.active_profile,
+            luminosity: status.luminosity,
+            devices: status.devices.len(),
+            busy: status.busy,
+        }
+    }
+}
+
+/// Keeps the last view. Each update sends the menu to the desktop shell again,
+/// so the tray updates only after a change.
+#[derive(Default)]
+struct Shown(Option<View>);
+
+impl Shown {
+    /// Returns true when the tray must show this view.
+    fn replace(&mut self, view: &View) -> bool {
+        let changed = self.0.as_ref() != Some(view);
+        if changed {
+            self.0 = Some(view.clone());
+        }
+        changed
+    }
+
+    /// The user used the menu, so show the next view in all cases.
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+}
+
+type SharedWorker = Arc<Mutex<Worker>>;
+
+pub struct ArgbfyTray {
+    /// Requests can block for seconds, so the menu never does them itself.
+    worker: SharedWorker,
+    view: View,
+    /// Sequence number of the newest luminosity command.
+    luminosity_seq: u64,
+}
+
 impl ArgbfyTray {
-    fn new(worker: Worker) -> Self {
+    fn new(worker: SharedWorker) -> Self {
+        let status = Status {
+            luminosity: AppConfig::load().default_luminosity.min(100),
+            ..Status::default()
+        };
         Self {
             worker,
-            profiles: ordered_profiles(),
-            active_profile: None,
-            luminosity: AppConfig::load().default_luminosity.min(100),
+            view: View::new(status, ordered_profiles()),
             luminosity_seq: 0,
-            devices: 0,
-            busy: false,
         }
     }
 
-    fn show_status(&mut self, seq: u64, st: Status) {
-        self.busy = st.busy;
-        self.devices = st.devices.len();
-        self.active_profile = st.active_profile;
+    fn send(&self, command: Command) -> u64 {
+        send(&self.worker, command)
+    }
+
+    fn show(&mut self, seq: u64, mut view: View) {
         // An older status must not undo a step that the user selected later.
-        if seq >= self.luminosity_seq {
-            self.luminosity = st.luminosity;
+        if seq < self.luminosity_seq {
+            view.luminosity = self.view.luminosity;
         }
-        self.profiles = ordered_profiles();
+        self.view = view;
     }
 
     fn apply(&mut self, name: &str) {
-        self.worker.send(Command::ApplyProfile {
+        self.send(Command::ApplyProfile {
             name: name.to_string(),
-            luminosity: Some(self.luminosity),
+            luminosity: Some(self.view.luminosity),
             curve: AppConfig::load().luminosity_curve,
             target: Target::All,
         });
     }
 
     fn lights_off(&mut self) {
-        self.worker.send(Command::ApplyProfile {
+        self.send(Command::ApplyProfile {
             name: "Dark Zero".into(),
             luminosity: None,
             curve: AppConfig::load().luminosity_curve,
@@ -78,13 +120,18 @@ impl ArgbfyTray {
     }
 
     fn set_luminosity(&mut self, luminosity: u8) {
-        self.luminosity = luminosity;
-        self.luminosity_seq = self.worker.send(Command::SetLuminosity {
+        self.view.luminosity = luminosity;
+        self.luminosity_seq = self.send(Command::SetLuminosity {
             luminosity,
             curve: AppConfig::load().luminosity_curve,
             live: false,
         });
     }
+}
+
+fn send(worker: &SharedWorker, command: Command) -> u64 {
+    let mut worker = worker.lock().unwrap_or_else(|p| p.into_inner());
+    worker.send(command)
 }
 
 /// Profiles ordered by category, then by name.
@@ -137,8 +184,8 @@ impl Tray for ArgbfyTray {
             title: "ARGBfy".into(),
             description: format!(
                 "{} | {}%",
-                self.active_profile.as_deref().unwrap_or("No profile"),
-                self.luminosity
+                self.view.active_profile.as_deref().unwrap_or("No profile"),
+                self.view.luminosity
             ),
         }
     }
@@ -150,16 +197,20 @@ impl Tray for ArgbfyTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let header = format!(
             "{}  |  {}%  |  {} controller{}{}",
-            self.active_profile.as_deref().unwrap_or("No profile"),
-            self.luminosity,
-            self.devices,
-            if self.devices == 1 { "" } else { "s" },
-            if self.busy { "  |  daemon busy" } else { "" }
+            self.view.active_profile.as_deref().unwrap_or("No profile"),
+            self.view.luminosity,
+            self.view.devices,
+            if self.view.devices == 1 { "" } else { "s" },
+            if self.view.busy {
+                "  |  daemon busy"
+            } else {
+                ""
+            }
         );
 
         let mut profile_items: Vec<MenuItem<Self>> = Vec::new();
         for (cat_label, entries) in
-            tray_profile_groups(&self.profiles, self.active_profile.as_deref())
+            tray_profile_groups(&self.view.profiles, self.view.active_profile.as_deref())
         {
             let mut group: Vec<MenuItem<Self>> = Vec::new();
             let mut group_active = false;
@@ -195,7 +246,7 @@ impl Tray for ArgbfyTray {
             .map(|&(value, label)| {
                 CheckmarkItem {
                     label: label.into(),
-                    checked: self.luminosity == value,
+                    checked: self.view.luminosity == value,
                     activate: Box::new(move |this: &mut Self| this.set_luminosity(value)),
                     ..Default::default()
                 }
@@ -225,7 +276,7 @@ impl Tray for ArgbfyTray {
             }
             .into(),
             SubMenu {
-                label: format!("Luminosity ({}%)", self.luminosity),
+                label: format!("Luminosity ({}%)", self.view.luminosity),
                 submenu: lum_items,
                 ..Default::default()
             }
@@ -241,7 +292,7 @@ impl Tray for ArgbfyTray {
                 label: "Reload Controllers".into(),
                 icon_name: "view-refresh".into(),
                 activate: Box::new(|this: &mut Self| {
-                    this.worker.send(Command::Reload);
+                    this.send(Command::Reload);
                 }),
                 ..Default::default()
             }
@@ -276,33 +327,44 @@ pub fn run_tray() -> Result<(), String> {
     };
     instance::serve_tray(listener);
     let (tx, events) = std::sync::mpsc::channel();
-    let mut worker = Worker::spawn(Backend::new, move |e| {
+    let worker = Worker::spawn(Backend::new, move |e| {
         let _ = tx.send(e);
     })
     .map_err(|e| format!("cannot start the backend thread: {e}"))?;
-    worker.send(Command::Refresh);
-    let handle = ArgbfyTray::new(worker)
+    let worker = Arc::new(Mutex::new(worker));
+    send(&worker, Command::Refresh);
+    let handle = ArgbfyTray::new(Arc::clone(&worker))
         .assume_sni_available(true)
         .spawn()
         .map_err(|e| format!("failed to register status icon: {e}"))?;
 
     // Refresh the state periodically so checkmarks follow changes made by the
     // GUI or CLI. Wait for each status before the next request.
-    let mut next_refresh = None;
+    let mut next_refresh: Option<Instant> = None;
+    let mut shown = Shown::default();
     while !handle.is_closed() {
-        match events.recv_timeout(POLL_INTERVAL) {
+        let wait = next_refresh.map_or(REFRESH_INTERVAL, |t| {
+            t.saturating_duration_since(Instant::now())
+        });
+        match events.recv_timeout(wait) {
             Ok(Event::Status { seq, status }) => {
-                handle.update(|t: &mut ArgbfyTray| t.show_status(seq, status));
+                let view = View::new(status, ordered_profiles());
+                if shown.replace(&view) {
+                    handle.update(|t: &mut ArgbfyTray| t.show(seq, view));
+                }
                 next_refresh = Some(Instant::now() + REFRESH_INTERVAL);
             }
-            Ok(Event::Done { result, .. }) => match result {
-                Ok(out) => {
-                    for w in out.warnings {
-                        eprintln!("argbfy-gui: {w}");
+            Ok(Event::Done { result, .. }) => {
+                shown.forget();
+                match result {
+                    Ok(out) => {
+                        for w in out.warnings {
+                            eprintln!("argbfy-gui: {w}");
+                        }
                     }
+                    Err(e) => eprintln!("argbfy-gui: {e}"),
                 }
-                Err(e) => eprintln!("argbfy-gui: {e}"),
-            },
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 instance::cleanup_tray_socket();
@@ -311,9 +373,7 @@ pub fn run_tray() -> Result<(), String> {
         }
         if next_refresh.is_some_and(|t| Instant::now() >= t) {
             next_refresh = None;
-            handle.update(|t: &mut ArgbfyTray| {
-                t.worker.send(Command::Refresh);
-            });
+            send(&worker, Command::Refresh);
         }
     }
     instance::cleanup_tray_socket();
@@ -327,16 +387,34 @@ mod tests {
 
     type Commands = std::sync::mpsc::Receiver<(u64, Command)>;
 
+    fn view(luminosity: u8) -> View {
+        let status = Status {
+            luminosity,
+            ..Status::default()
+        };
+        View::new(status, builtin_profiles())
+    }
+
+    #[test]
+    fn tray_updates_only_after_a_change_or_a_command() {
+        let mut shown = Shown::default();
+        assert!(shown.replace(&view(100)));
+        assert!(!shown.replace(&view(100)), "nothing changed");
+        assert!(shown.replace(&view(50)));
+        let mut fewer = view(50);
+        fewer.profiles.pop();
+        assert!(shown.replace(&fewer), "the user deleted a profile");
+        // A command that failed must move the check mark back.
+        shown.forget();
+        assert!(shown.replace(&fewer));
+    }
+
     fn test_tray() -> (ArgbfyTray, Commands) {
         let (worker, commands) = Worker::detached();
         let tray = ArgbfyTray {
-            worker,
-            profiles: builtin_profiles(),
-            active_profile: None,
-            luminosity: 100,
+            worker: Arc::new(Mutex::new(worker)),
+            view: view(100),
             luminosity_seq: 0,
-            devices: 0,
-            busy: false,
         };
         (tray, commands)
     }
@@ -354,14 +432,10 @@ mod tests {
                 ..
             }
         ));
-        let old = Status {
-            luminosity: 100,
-            ..Status::default()
-        };
-        tray.show_status(seq - 1, old.clone());
-        assert_eq!(tray.luminosity, 25);
-        tray.show_status(seq, old);
-        assert_eq!(tray.luminosity, 100);
+        tray.show(seq - 1, view(100));
+        assert_eq!(tray.view.luminosity, 25);
+        tray.show(seq, view(100));
+        assert_eq!(tray.view.luminosity, 100);
     }
 
     #[test]

@@ -247,6 +247,17 @@ impl Hsl {
 
 /// Generate count LED colors smoothly interpolated cyclically across palette.
 pub fn interpolate_palette(palette: &[Rgb], count: usize, cycle_leds: usize) -> Vec<Rgb> {
+    interpolate_palette_at(palette, count, cycle_leds, 0.0)
+}
+
+/// The same as [`interpolate_palette`], with the pattern moved forward by
+/// `phase` cycles.
+pub fn interpolate_palette_at(
+    palette: &[Rgb],
+    count: usize,
+    cycle_leds: usize,
+    phase: f64,
+) -> Vec<Rgb> {
     if count == 0 {
         return Vec::new();
     }
@@ -260,7 +271,7 @@ pub fn interpolate_palette(palette: &[Rgb], count: usize, cycle_leds: usize) -> 
     let n = palette.len();
     (0..count)
         .map(|i| {
-            let pos = ((i % span) as f64 / span as f64) * n as f64;
+            let pos = ((i % span) as f64 / span as f64 - phase).rem_euclid(1.0) * n as f64;
             let idx = (pos.floor() as usize) % n;
             let next = (idx + 1) % n;
             let frac = pos - pos.floor();

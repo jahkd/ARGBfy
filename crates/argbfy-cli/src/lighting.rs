@@ -1,7 +1,7 @@
 //! Lighting actions, and the ordered list that the daemon replays.
 
-use argbfy_core::animation::is_renderable;
-use argbfy_core::color::{LuminosityCurve, Rgb};
+use argbfy_core::animation::{is_renderable, render_frame, render_gradient};
+use argbfy_core::color::{scale_colors, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
 use argbfy_core::controller::RgbController;
 use argbfy_core::profile::{find_profile, Profile, ProfileCategory, ProfileEffect};
@@ -25,6 +25,7 @@ pub enum Lighting {
     Gradient {
         palette: Vec<Rgb>,
         cycle_leds: usize,
+        animate: bool,
     },
     Mode {
         mode: String,
@@ -56,9 +57,11 @@ impl Lighting {
             Lighting::Gradient {
                 palette,
                 cycle_leds,
+                animate,
             } => ProfileEffect::Gradient {
                 palette: palette.clone(),
                 cycle_leds: *cycle_leds,
+                animate: *animate,
             },
             Lighting::Mode { mode, color } => ProfileEffect::HardwareMode {
                 mode: mode.clone(),
@@ -197,6 +200,7 @@ fn describe(
         Lighting::Profile(_) => {
             let kind = match prof.effect {
                 ProfileEffect::Solid { .. } => "solid",
+                ProfileEffect::Gradient { animate: true, .. } => "animated gradient",
                 ProfileEffect::Gradient { .. } => "gradient",
                 ProfileEffect::HardwareMode { .. } => "hardware mode",
             };
@@ -295,13 +299,47 @@ pub struct Replay {
     pub warnings: Vec<String>,
 }
 
+/// What the daemon renders frame by frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Animation {
+    Effect {
+        mode: String,
+        color: Option<Rgb>,
+    },
+    Gradient {
+        palette: Vec<Rgb>,
+        cycle_leds: usize,
+    },
+}
+
+impl Animation {
+    /// Colors of one zone with `count` LEDs at `time_s` seconds.
+    pub fn frame(&self, count: usize, time_s: f64, level: Level) -> Vec<Rgb> {
+        let Level { luminosity, curve } = level;
+        match self {
+            Animation::Effect { mode, color } => scale_colors(
+                &render_frame(mode, count, time_s, *color),
+                luminosity,
+                curve,
+            ),
+            // Scale the palette first, as the still gradient does.
+            Animation::Gradient {
+                palette,
+                cycle_leds,
+            } => {
+                let palette = scale_colors(palette, luminosity, curve);
+                render_gradient(&palette, count, *cycle_leds, time_s)
+            }
+        }
+    }
+}
+
 /// A controller and the zones that the daemon animates in software.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimTarget {
     pub device: usize,
     pub zones: Vec<usize>,
-    pub mode: String,
-    pub color: Option<Rgb>,
+    pub animation: Animation,
     pub level: Level,
 }
 
@@ -363,6 +401,26 @@ impl ActionList {
             .iter()
             .filter_map(|e| e.device.as_ref())
             .any(|d| !keys.contains(d))
+    }
+
+    /// Controllers that show this profile now, on one zone or on all zones.
+    pub fn devices_with_profile(
+        &self,
+        ctrls: &[Box<dyn RgbController>],
+        profile: &str,
+    ) -> Vec<usize> {
+        let shows = |step: &Step<'_>| {
+            matches!(&step.0.lighting, Lighting::Profile(name)
+                if name.trim().eq_ignore_ascii_case(profile.trim()))
+        };
+        let steps = self.steps();
+        let keys = device_keys(ctrls);
+        (0..ctrls.len())
+            .filter(|&i| {
+                let mine = steps_for(&steps, &keys[i], ctrls[i].as_ref());
+                mine.into_iter().any(shows)
+            })
+            .collect()
     }
 
     fn steps(&self) -> Vec<Step<'_>> {
@@ -432,19 +490,32 @@ impl ActionList {
                     continue;
                 }
                 let effect = prof.as_ref().map(|p| &p.effect);
-                let mode = match effect {
+                let animation = match effect {
                     Some(ProfileEffect::HardwareMode { mode, color }) => {
-                        software_mode(ctrl, mode, *color, entry.level.luminosity)
-                            .map(|m| (m, *color))
+                        software_mode(ctrl, mode, *color, entry.level.luminosity).map(|mode| {
+                            Animation::Effect {
+                                mode,
+                                color: *color,
+                            }
+                        })
+                    }
+                    Some(ProfileEffect::Gradient {
+                        palette,
+                        cycle_leds,
+                        animate: true,
+                    }) if palette.len() > 1 && entry.level.luminosity > 0 => {
+                        Some(Animation::Gradient {
+                            palette: palette.clone(),
+                            cycle_leds: *cycle_leds,
+                        })
                     }
                     _ => None,
                 };
-                match mode {
-                    Some((mode, color)) => targets.push(AnimTarget {
+                match animation {
+                    Some(animation) => targets.push(AnimTarget {
                         device: idx,
                         zones,
-                        mode,
-                        color,
+                        animation,
                         level: entry.level,
                     }),
                     None => complete = false,

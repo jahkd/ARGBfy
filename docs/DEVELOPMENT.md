@@ -32,7 +32,7 @@ ARGBfy/
 | Windows | aarch64 | `aarch64-pc-windows-msvc` | `windows-2025`, cross compiler, no tests |
 | Windows | x86 | `i686-pc-windows-msvc` | `windows-2025` |
 
-The Linux jobs run in an `ubuntu:22.04` container, so the programs need only glibc 2.35. `package-release.sh` stops when a program needs a newer glibc.
+The Linux jobs run in an `ubuntu:22.04` container. The programs must run with glibc 2.34, which is the version of RHEL 9. `package-release.sh` stops when a program needs a newer glibc. Ubuntu 22.04 has glibc 2.35, so `argbfy-gui` contains its own `hypotf` function (`compat.rs`).
 
 - **HID.** Linux uses `hidapi` with the `linux-native` backend (hidraw). Windows uses the default `hidapi` backend.
 - **Daemon IPC.** Each message is one line of JSON. On Unix the daemon listens on `$XDG_RUNTIME_DIR/argbfy.sock`. On Windows it listens on `127.0.0.1:47391`. All local accounts can open this port, so each request must contain the token from `%LOCALAPPDATA%\ARGBfy\daemon.token`. The daemon makes a new token at each start.
@@ -86,6 +86,7 @@ After a rescan, the daemon sends the lighting of each controller and each zone a
 | `Ping`, `List`, `Status` | Read the state. The answer comes from a copy, so a slow controller does not delay it. |
 | `ApplyProfile`, `SetColor`, `ApplyGradient`, `SetMode` | Change the lighting. |
 | `SetLuminosity` | Apply all active lighting again at a new luminosity. Without active lighting, save the level only. |
+| `ProfileChanged` | A client changed a saved profile. Send it again to the controllers that show it. |
 | `ResizeZone` | Change the LED count of a zone and save it in `config.toml`. |
 | `ReloadDevices` | Read `config.toml`, detect again, and apply the active lighting. |
 | `Shutdown` | Stop the daemon. |
@@ -98,10 +99,12 @@ When `ApplyProfile` has no luminosity, the daemon uses the current luminosity. `
 
 ### Software Effects
 
-`argbfy_core::animation::render_frame` renders effects in Direct mode at 10 frames per second. The daemon uses it in two cases:
+The daemon renders effects in Direct mode at 10 frames per second. It uses `argbfy_core::animation::render_frame` in two cases:
 
 1. The controller has a hardware effect, the effect has no hardware brightness, and the luminosity is between 1% and 99%.
 2. The controller does not have the effect, but `is_renderable` returns true (for example "Candle Flicker"). This case applies at all luminosity values above 0%.
+
+The daemon uses `render_gradient` for a gradient with `animate: true`. The first frame is equal to the still gradient. The pattern moves by one full cycle in 6 seconds. The `animate` field is absent from the profile file when it is false.
 
 `FrameCache` skips a frame that is the same as the last frame for that zone. Smart lights (for example Hue, WLED, and Kasa) get at most 2 frames per second. A controller that fails gets no frames for 1 to 30 seconds.
 

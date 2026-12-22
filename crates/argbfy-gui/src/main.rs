@@ -7,6 +7,8 @@
 //!   and make sure the tray icon is running on Linux.
 
 mod backend;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod compat;
 mod icons;
 mod instance;
 mod system;

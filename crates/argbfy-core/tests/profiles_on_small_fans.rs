@@ -3,7 +3,9 @@
 //! Users often keep the default header size (120 LEDs) and connect a fan with
 //! fewer LEDs. The fan shows only the first LEDs of the zone.
 
-use argbfy_core::animation::{is_renderable, render_frame, FRAME_INTERVAL_MS};
+use argbfy_core::animation::{
+    is_renderable, render_frame, render_gradient, FRAME_INTERVAL_MS, GRADIENT_CYCLE_S,
+};
 use argbfy_core::color::{interpolate_palette, Rgb};
 use argbfy_core::profile::{builtin_profiles, ProfileEffect};
 use std::collections::HashSet;
@@ -65,6 +67,7 @@ fn each_gradient_shows_all_its_colors_on_a_small_fan() {
         let ProfileEffect::Gradient {
             palette,
             cycle_leds,
+            ..
         } = &p.effect
         else {
             continue;
@@ -173,4 +176,51 @@ fn flashing_effects_are_on_and_off_at_the_frame_rate() {
         let changes = frames.windows(2).filter(|w| w[0] != w[1]).count();
         assert!(changes >= min_changes, "{mode}: {changes} changes");
     }
+}
+
+#[test]
+fn each_animated_gradient_starts_still_and_then_moves_smoothly() {
+    let step = FRAME_INTERVAL_MS as f64 / 1000.0;
+    let mut checked = 0;
+    for p in builtin_profiles() {
+        let ProfileEffect::Gradient {
+            palette,
+            cycle_leds,
+            ..
+        } = &p.effect
+        else {
+            continue;
+        };
+        for (zone, leds) in SETUPS {
+            let frame = |t: f64| {
+                let mut f = render_gradient(palette, zone, *cycle_leds, t);
+                assert_eq!(f.len(), zone);
+                f.truncate(leds);
+                f
+            };
+            // No jump when the daemon starts the animation or repeats it.
+            let mut still = interpolate_palette(palette, zone, *cycle_leds);
+            still.truncate(leds);
+            assert_eq!(frame(0.0), still, "{}", p.name);
+            assert_eq!(frame(GRADIENT_CYCLE_S), still, "{}", p.name);
+
+            let frames: Vec<Vec<Rgb>> = (0..(GRADIENT_CYCLE_S / step) as usize)
+                .map(|i| frame(i as f64 * step))
+                .collect();
+            for led in 0..leds {
+                // Each LED shows each color, also in a zone with one LED.
+                for want in palette {
+                    let best = frames.iter().map(|f| distance(f[led], *want)).min();
+                    assert!(best.unwrap() <= 24, "{} LED {led}: {want:?}", p.name);
+                }
+                let jump = frames
+                    .windows(2)
+                    .map(|w| distance(w[0][led], w[1][led]))
+                    .max();
+                assert!(jump.unwrap() <= 40, "{} LED {led}: {jump:?}", p.name);
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked >= 30, "{checked}");
 }

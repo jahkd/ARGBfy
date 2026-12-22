@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build and package Linux release artifacts (.tar.gz, .deb, .rpm, .AppImage) + SHA256SUMS.
 #
-# The programs must run with glibc 2.35. A build on a newer system needs a newer glibc, and
+# The programs must run with glibc 2.34 (RHEL 9). A build on a newer system needs a newer glibc, and
 # this script then stops. Use scripts/package-in-container.sh to build on Ubuntu 22.04.
 #
 # Usage: scripts/package-release.sh [VERSION]
@@ -18,7 +18,7 @@ set -euo pipefail
 #   APPIMAGETOOL        Path to appimagetool. Empty means: find it on PATH, else skip the AppImage.
 #   APPIMAGE_RUNTIME    Path to the AppImage runtime for the target architecture.
 #                       Empty means: appimagetool downloads its default runtime.
-#   GLIBC_BASELINE      Highest glibc version that the programs can need. The default is 2.35.
+#   GLIBC_BASELINE      Highest glibc version that the programs can need. The default is 2.34.
 #   SKIP_BUILD=1        Use the binaries that are already built.
 if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
   echo "error: CARGO_BUILD_TARGET is set. Use ARGBFY_TARGET." >&2
@@ -26,7 +26,7 @@ if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
 fi
 VERSION="${1:-$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')}"
 OS="linux"
-GLIBC_BASELINE="${GLIBC_BASELINE:-2.35}"
+GLIBC_BASELINE="${GLIBC_BASELINE:-2.34}"
 TARGET="${ARGBFY_TARGET:-}"
 if [ -n "${TARGET}" ]; then
   TARGET_ARCH="${TARGET%%-*}"

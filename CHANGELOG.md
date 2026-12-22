@@ -4,6 +4,26 @@ This file lists the notable changes in each ARGBfy release.
 It uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-22
+
+### Added
+- **Animated gradients.** Each gradient profile has an **Animate** checkbox on the Profiles tab. The colors move along the LEDs, and one cycle takes 6 seconds. The daemon must run.
+- ARGBfy saves the setting in the profile. The tray, the CLI, and the startup profile also use it. If the profile is active, the LEDs change immediately.
+- The gradient editor in the Lighting tab has the same checkbox for your own gradients.
+- `argbfy profile animate <name> <on|off>` changes the setting from the command line.
+
+- **RHEL 9 support.** The Linux packages now need glibc 2.34, not 2.35. They also run on Rocky Linux 9 and AlmaLinux 9.
+
+### Changed
+- The search box on the Profiles tab is easier to see. It is now above the categories.
+- The tray uses less CPU time. It updates its menu only after a change, and it decodes its icons one time.
+- ARGBfy makes the list of built-in profiles one time. The GUI, the tray, and the daemon read the profiles faster.
+- The daemon applies a change immediately when an animation runs. Before, it waited up to 0.1 seconds.
+- The programs are smaller.
+
+### Upgrade Notes
+- Update the CLI, the GUI, and the daemon together. A daemon of an older version does not know the new request.
+
 ## [1.3.0] - 2026-12-22
 
 This release fixes the problems from a full audit of the program.

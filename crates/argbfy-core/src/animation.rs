@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::color::{Hsv, Rgb};
+use crate::color::{interpolate_palette_at, Hsv, Rgb};
 use crate::controller::DeviceInfo;
 use std::time::Duration;
 
@@ -17,6 +17,9 @@ pub const FRAME_INTERVAL_MS: u64 = 100;
 /// are connected. The first LEDs must show the complete pattern, so a fan shows
 /// all colors.
 pub const PATTERN_LEDS: usize = 12;
+
+/// Time in seconds for an animated gradient to move by one full pattern.
+pub const GRADIENT_CYCLE_S: f64 = 6.0;
 
 /// Tracks the last rendered RGB frame per `(device, zone)` so the daemon skips
 /// redundant USB/transport writes when quantized or dimmed frames are identical.
@@ -90,6 +93,13 @@ fn noise(a: u64, b: u64) -> f64 {
 
 fn norm(name: &str) -> String {
     name.trim().to_ascii_lowercase()
+}
+
+/// Render one frame of an animated gradient at `time_s` seconds since its start.
+/// The first frame is equal to the still gradient, so the start shows no jump.
+pub fn render_gradient(palette: &[Rgb], count: usize, cycle_leds: usize, time_s: f64) -> Vec<Rgb> {
+    let phase = (time_s.max(0.0) / GRADIENT_CYCLE_S).fract();
+    interpolate_palette_at(palette, count, cycle_leds, phase)
 }
 
 /// Returns true when the daemon can render this hardware mode in software.

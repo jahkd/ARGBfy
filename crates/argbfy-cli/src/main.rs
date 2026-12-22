@@ -13,7 +13,8 @@ use argbfy_core::controller::DeviceSnapshot;
 use argbfy_core::drivers::DriverRegistry;
 use argbfy_core::ipc::{daemon_present_at, try_request, DaemonRequest, DaemonResponse};
 use argbfy_core::profile::{
-    find_profile, group_profiles, init_profiles, list_profiles, save_profile_to, ProfileCategory,
+    find_profile, group_profiles, init_profiles, list_profiles, save_profile_to,
+    set_gradient_animation_in, ProfileCategory,
 };
 use argbfy_core::transport::HidApiTransport;
 use argbfy_core::updater::{check_for_updates, install_update, UpdateCheckOutcome};
@@ -207,11 +208,24 @@ enum ProfileAction {
         #[arg(short, long)]
         force: bool,
     },
+    /// Turn the animation of a gradient profile on or off. The daemon must run to move the colors.
+    Animate {
+        /// Profile name (for example sunset).
+        name: String,
+        /// Animation state.
+        state: Switch,
+    },
     /// Show the JSON definition of a profile.
     Show {
         /// Profile name.
         name: String,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -296,7 +310,7 @@ fn run(cli: Cli) -> Result<(), String> {
             print!("{}", unit::current_unit());
             Ok(())
         }
-        Command::Profile { action } => handle_profile_cmd(action),
+        Command::Profile { action } => handle_profile_cmd(&client, action),
         Command::Profiles { category } => list_profiles_grouped(category.as_deref()),
         Command::Daemon { profile } => daemon::run(&client.socket, config, profile.as_deref()),
         Command::Stop => stop_daemon(&client.socket).map(|message| println!("{message}")),
@@ -542,7 +556,7 @@ fn list_profiles_grouped(category: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_profile_cmd(action: ProfileAction) -> Result<(), String> {
+fn handle_profile_cmd(client: &Client, action: ProfileAction) -> Result<(), String> {
     match action {
         ProfileAction::List { category } => list_profiles_grouped(category.as_deref()),
         ProfileAction::Init {
@@ -561,6 +575,19 @@ fn handle_profile_cmd(action: ProfileAction) -> Result<(), String> {
                 AppConfig::profiles_dir().display()
             );
             Ok(())
+        }
+        ProfileAction::Animate { name, state } => {
+            let on = state == Switch::On;
+            let saved = set_gradient_animation_in(&AppConfig::profiles_dir(), &name, on)?;
+            println!(
+                "The animation of profile '{}' is {}.",
+                saved.name,
+                if on { "on" } else { "off" }
+            );
+            let req = DaemonRequest::ProfileChanged {
+                profile: saved.name,
+            };
+            client.request(&req)?.map_or(Ok(()), print_daemon_result)
         }
         ProfileAction::Show { name } => {
             let prof = find_profile(&name).ok_or_else(|| format!("profile '{name}' not found"))?;

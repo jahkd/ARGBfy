@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (for example v1.3.0)"
+        description: "Release tag to publish (for example v1.4.0)"
         required: true
         type: string
 
@@ -68,7 +68,7 @@ jobs:
             target: armv7-unknown-linux-gnueabihf
     name: Package (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # This image sets the minimum glibc version (2.35). scripts/package-in-container.sh reads this line.
+    # The programs must run with glibc 2.34, and scripts/package-release.sh checks it. scripts/package-in-container.sh reads this line.
     container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
     env:
       ARGBFY_TARGET: ${{ matrix.target }}

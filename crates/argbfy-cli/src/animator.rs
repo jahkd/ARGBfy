@@ -2,8 +2,8 @@
 //! do not have the effect.
 
 use crate::lighting::{AnimTarget, Controllers, Level};
-use argbfy_core::animation::{min_frame_interval, render_frame, FrameCache, FRAME_INTERVAL_MS};
-use argbfy_core::color::{scale_colors, LuminosityCurve};
+use argbfy_core::animation::{min_frame_interval, FrameCache, FRAME_INTERVAL_MS};
+use argbfy_core::color::LuminosityCurve;
 use argbfy_core::controller::{DeviceType, RgbController};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,17 +134,16 @@ fn draw(
     level: Option<Level>,
     cache: &mut FrameCache,
 ) -> argbfy_core::controller::Result<bool> {
-    let Level { luminosity, curve } = level.unwrap_or(target.level);
+    let level = level.unwrap_or(target.level);
     let mut changed = Vec::new();
     for &zone in &target.zones {
         let count = ctrl.zones().get(zone).map_or(0, |z| z.leds_count);
         if count == 0 {
             continue;
         }
-        let frame = render_frame(&target.mode, count, time_s, target.color);
-        let scaled = scale_colors(&frame, luminosity, curve);
-        if cache.has_changed(target.device, zone, &scaled) {
-            changed.push((zone, scaled));
+        let frame = target.animation.frame(count, time_s, level);
+        if cache.has_changed(target.device, zone, &frame) {
+            changed.push((zone, frame));
         }
     }
     if changed.is_empty() {
@@ -190,6 +189,7 @@ impl SoftwareAnimator {
     pub fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }
@@ -214,7 +214,8 @@ impl SoftwareAnimator {
                     let new_level = *lock(&level);
                     let time_s = started.elapsed().as_secs_f64();
                     renderer.frame(&ctrls, &backoff, time_s, new_level, running);
-                    std::thread::sleep(Duration::from_millis(FRAME_INTERVAL_MS));
+                    // `stop` ends this wait early.
+                    std::thread::park_timeout(Duration::from_millis(FRAME_INTERVAL_MS));
                 }
             })
             .ok();
@@ -230,14 +231,17 @@ impl Drop for SoftwareAnimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lighting::Animation;
     use crate::testing::MockCtrl;
 
     fn target(device: usize) -> AnimTarget {
         AnimTarget {
             device,
             zones: vec![0],
-            mode: "Rainbow".into(),
-            color: None,
+            animation: Animation::Effect {
+                mode: "Rainbow".into(),
+                color: None,
+            },
             level: Level {
                 luminosity: 50,
                 curve: LuminosityCurve::Linear,
@@ -290,5 +294,25 @@ mod tests {
         assert!(!b.is_waiting(3, t));
         b.failed(4, true, t);
         assert!(b.is_waiting(4, t + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_the_next_frame() {
+        let (usb, log) = MockCtrl::usb("A").build();
+        let ctrls: SharedControllers = Arc::new(Mutex::new(vec![usb]));
+        let mut animator = SoftwareAnimator::default();
+        let mut waited = Duration::ZERO;
+        for _ in 0..10 {
+            let calls = log.calls();
+            animator.start(Arc::clone(&ctrls), vec![target(0)]);
+            while log.calls() == calls {
+                std::thread::yield_now();
+            }
+            let begin = Instant::now();
+            animator.stop();
+            waited += begin.elapsed();
+        }
+        let interval = Duration::from_millis(FRAME_INTERVAL_MS);
+        assert!(waited < interval * 5, "10 stops: {waited:?}");
     }
 }

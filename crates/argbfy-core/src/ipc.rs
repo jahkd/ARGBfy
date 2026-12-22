@@ -37,6 +37,9 @@ pub enum DaemonRequest {
     ApplyGradient {
         palette: Vec<Rgb>,
         cycle_leds: usize,
+        /// Move the pattern along the LEDs.
+        #[serde(default)]
+        animate: bool,
         luminosity: u8,
         curve: LuminosityCurve,
         device: Option<usize>,
@@ -58,6 +61,11 @@ pub enum DaemonRequest {
     SetLuminosity {
         luminosity: u8,
         curve: LuminosityCurve,
+    },
+    /// A client changed a saved profile. Send it again to the controllers that
+    /// show it.
+    ProfileChanged {
+        profile: String,
     },
     /// Re-read config.toml and re-detect all controllers.
     ReloadDevices,
@@ -335,6 +343,7 @@ mod tests {
         let req = DaemonRequest::ApplyGradient {
             palette: vec![Rgb::new(255, 0, 0), Rgb::new(0, 0, 255)],
             cycle_leds: 16,
+            animate: true,
             luminosity: 40,
             curve: LuminosityCurve::Linear,
             device: Some(0),
@@ -344,7 +353,21 @@ mod tests {
         let back: DaemonRequest = serde_json::from_str(&s).unwrap();
         assert!(matches!(
             back,
-            DaemonRequest::ApplyGradient { zone: Some(2), .. }
+            DaemonRequest::ApplyGradient {
+                zone: Some(2),
+                animate: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn gradient_request_without_animate_is_still() {
+        let raw = r##"{"op":"apply_gradient","palette":[{"r":255,"g":0,"b":0}],"cycle_leds":12,"luminosity":50,"curve":"linear","device":null}"##;
+        let req: DaemonRequest = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            req,
+            DaemonRequest::ApplyGradient { animate: false, .. }
         ));
     }
 }

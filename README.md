@@ -53,7 +53,7 @@ ARGBfy does not support these devices, because it does not have their protocol y
 
 Download the package for your distribution and architecture from [GitHub Releases](https://github.com/jahkd/ARGBfy/releases).
 
-The packages need glibc 2.35 or newer. Examples: Ubuntu 22.04, Linux Mint 21, Debian 12, Raspberry Pi OS 12, and later versions. RHEL 9 has glibc 2.34, so the packages do not work on it.
+The packages need glibc 2.34 or newer. Examples: RHEL 9, Rocky Linux 9, AlmaLinux 9, Ubuntu 22.04, Linux Mint 21, Debian 12, Raspberry Pi OS 12, and later versions.
 
 | Format | x86_64 | aarch64 | armv7 |
 |---|---|---|---|
@@ -64,10 +64,10 @@ The packages need glibc 2.35 or newer. Examples: Ubuntu 22.04, Linux Mint 21, De
 
 ```bash
 # Debian, Ubuntu
-sudo apt install ./argbfy_1.3.0_amd64.deb
+sudo apt install ./argbfy_1.4.0_amd64.deb
 
 # Fedora
-sudo dnf install ./argbfy-1.3.0-1.x86_64.rpm
+sudo dnf install ./argbfy-1.4.0-1.x86_64.rpm
 
 # Archive
 tar -xzf argbfy-linux-x86_64.tar.gz
@@ -80,9 +80,9 @@ The `.deb` and `.rpm` packages install the binaries in `/usr/bin`, the udev rule
 To run the AppImage:
 
 ```bash
-chmod +x argbfy-1.3.0-linux-x86_64.AppImage
-./argbfy-1.3.0-linux-x86_64.AppImage             # opens the GUI
-./argbfy-1.3.0-linux-x86_64.AppImage --cli list  # runs the CLI
+chmod +x argbfy-1.4.0-linux-x86_64.AppImage
+./argbfy-1.4.0-linux-x86_64.AppImage             # opens the GUI
+./argbfy-1.4.0-linux-x86_64.AppImage --cli list  # runs the CLI
 ```
 
 ### Windows
@@ -173,6 +173,7 @@ argbfy mode Rainbow              # Start the hardware Rainbow effect
 argbfy zone resize 0 1 60        # Set header 1 of controller 0 to 60 LEDs
 argbfy profiles                  # List the profiles by category
 argbfy profiles --category neon  # List one category
+argbfy profile animate sunset on # Animate a gradient profile (the daemon must run)
 argbfy profile init              # Install the missing built-in profiles
 argbfy version                   # Show the version, commit, and build date
 argbfy upgrade --check           # Check for a new release. Install nothing.
@@ -197,6 +198,7 @@ ARGBfy has 81 built-in profiles in six categories:
 
 Profiles that you save go in the Custom category.
 
+- Each gradient profile has an **Animate** checkbox on the Profiles tab. It moves the colors along the LEDs. ARGBfy saves the setting in the profile, so the tray, the CLI, and the startup profile also use it.
 - The daemon installs new built-in profiles in `~/.config/argbfy/profiles/` when it starts. It does not change profiles that are already there.
 - The Hardware Effects category has hardware effects and software effects. A software effect works on each controller that has a Direct mode.
 

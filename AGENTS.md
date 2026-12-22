@@ -79,7 +79,7 @@ Read this file before you change the code. The rules apply to people and to AI a
    | Linux | x86_64, aarch64, armv7 | `.tar.gz`, `.deb`, `.rpm`, `.AppImage` |
    | Windows | x86_64, aarch64, i686 | Setup `.exe`, portable `.zip` |
 
-   There is no macOS build. The Linux packages must run on glibc 2.35. The Windows programs must not need the Visual C++ runtime.
+   There is no macOS build. The Linux packages must run on glibc 2.34 (RHEL 9). The Windows programs must not need the Visual C++ runtime.
 2. Asset names must match `argbfy-core::updater`: `argbfy-linux-<arch>.tar.gz` and `argbfy-windows-<arch>.zip`.
 3. Put Unix-only code behind `#[cfg(unix)]` or `#[cfg(target_os = "linux")]`. Examples: `UnixListener`, `UnixStream`, `PermissionsExt`, `OpenOptionsExt`, `systemctl`, udev, systemd, `ksni`.
 4. Keep `windows_subsystem = "windows"` on `argbfy-gui` only. `argbfy` is a console application.

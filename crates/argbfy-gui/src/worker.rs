@@ -27,6 +27,7 @@ pub enum Command {
     ApplyGradient {
         palette: Vec<Rgb>,
         cycle_leds: usize,
+        animate: bool,
         luminosity: u8,
         curve: LuminosityCurve,
         target: Target,
@@ -47,6 +48,10 @@ pub enum Command {
         device: usize,
         zone: usize,
         size: usize,
+    },
+    /// The window changed a saved profile.
+    ProfileChanged {
+        name: String,
     },
     Reload,
 }
@@ -167,10 +172,11 @@ fn execute(backend: &mut Backend, command: Command) -> Option<Result<Outcome, St
         Command::ApplyGradient {
             palette,
             cycle_leds,
+            animate,
             luminosity,
             curve,
             target,
-        } => backend.apply_gradient(&palette, cycle_leds, luminosity, curve, target),
+        } => backend.apply_gradient(&palette, cycle_leds, animate, luminosity, curve, target),
         Command::SetMode {
             mode,
             color,
@@ -181,6 +187,7 @@ fn execute(backend: &mut Backend, command: Command) -> Option<Result<Outcome, St
             luminosity, curve, ..
         } => backend.set_luminosity(luminosity, curve),
         Command::ResizeZone { device, zone, size } => backend.resize_zone(device, zone, size),
+        Command::ProfileChanged { name } => backend.profile_changed(&name),
         Command::Reload => backend.reload(),
     })
 }

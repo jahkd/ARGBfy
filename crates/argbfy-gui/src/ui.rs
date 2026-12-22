@@ -11,7 +11,7 @@ use argbfy_core::controller::{DeviceInfo, DeviceSnapshot};
 use argbfy_core::drivers::DriverRegistry;
 use argbfy_core::profile::{
     delete_profile, group_profiles, is_builtin, list_profiles_in, save_profile_to,
-    validate_profile_name, Profile, ProfileCategory, ProfileEffect,
+    set_gradient_animation_in, validate_profile_name, Profile, ProfileCategory, ProfileEffect,
 };
 use argbfy_core::updater::{
     check_for_updates, install_update, ReleaseUpdateInfo, UpdateCheckOutcome, UpgradeReport,
@@ -60,6 +60,17 @@ enum StudioMode {
     Hardware,
 }
 
+/// What the user clicked on a profile card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardAction {
+    Apply,
+    SetStartup,
+    Delete,
+    Animate(bool),
+}
+
+const ANIMATE_HINT: &str = "Move the colors along the LEDs. The daemon must run.";
+
 /// Profiles tab category filter: `None` shows all categories.
 type ProfileFilter = Option<ProfileCategory>;
 
@@ -91,6 +102,7 @@ pub struct ArgbfyApp {
     hex_input: String,
     stops: Vec<Color32>,
     cycle_leds: usize,
+    gradient_animate: bool,
     gradient_name: String,
     hw_mode: Option<String>,
     hw_color: Color32,
@@ -282,6 +294,7 @@ impl ArgbfyApp {
                 Color32::from_rgb(0x9d, 0x00, 0xff),
             ],
             cycle_leds: 16,
+            gradient_animate: false,
             gradient_name: "my-gradient".into(),
             hw_mode: None,
             hw_color: Color32::from_rgb(0x00, 0x66, 0xff),
@@ -547,6 +560,17 @@ impl ArgbfyApp {
                 profile.name = name;
                 self.write_profile(&profile);
             }
+        }
+    }
+
+    /// Save the animation setting of a gradient. The daemon shows it immediately.
+    fn set_animation(&mut self, name: &str, on: bool) {
+        match set_gradient_animation_in(&self.paths.profiles, name, on) {
+            Ok(saved) => {
+                self.profiles = list_profiles_in(&self.paths.profiles);
+                self.send(Command::ProfileChanged { name: saved.name });
+            }
+            Err(e) => self.error(e),
         }
     }
 
@@ -1012,6 +1036,8 @@ impl ArgbfyApp {
                 ui.label("Cycle length (LEDs)");
                 ui.add(egui::Slider::new(&mut self.cycle_leds, 2..=120));
             });
+            ui.checkbox(&mut self.gradient_animate, "Animate")
+                .on_hover_text(ANIMATE_HINT);
             let palette: Vec<Rgb> = self.stops.iter().map(|c| rgb(*c)).collect();
             let preview = interpolate_palette(&palette, 96, self.cycle_leds);
             gradient_bar(ui, &preview, 26.0);
@@ -1027,6 +1053,7 @@ impl ArgbfyApp {
                     self.send_to_target(Command::ApplyGradient {
                         palette: palette.clone(),
                         cycle_leds: self.cycle_leds,
+                        animate: self.gradient_animate,
                         luminosity: self.luminosity,
                         curve: self.curve,
                         target: self.target,
@@ -1043,6 +1070,7 @@ impl ArgbfyApp {
                         effect: ProfileEffect::Gradient {
                             palette: palette.clone(),
                             cycle_leds: self.cycle_leds,
+                            animate: self.gradient_animate,
                         },
                         luminosity: 100,
                     });
@@ -1142,22 +1170,31 @@ impl ArgbfyApp {
     fn profiles_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Profiles");
         let profiles = self.profiles.clone();
-        ui.horizontal_wrapped(|ui| {
-            for (value, label) in category_pills(&profiles) {
-                ui.selectable_value(&mut self.filter, value, label);
-            }
-        });
         ui.horizontal(|ui| {
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.profile_search)
-                    .hint_text("Search profiles")
-                    .desired_width(220.0),
+                    .hint_text("Search profiles by name or description")
+                    .background_color(CARD)
+                    .margin(egui::vec2(8.0, 6.0))
+                    .desired_width(320.0),
             );
+            if !search.has_focus() {
+                // The box is dark on a dark page, so show its border.
+                let border = Stroke::new(1.0_f32, MUTED);
+                ui.painter()
+                    .rect_stroke(search.rect, 4.0, border, egui::StrokeKind::Inside);
+            }
             if !self.profile_search.is_empty() && ui.button("Clear").clicked() {
                 self.profile_search.clear();
             }
             if ui.button("Reload list").clicked() {
                 self.profiles = list_profiles_in(&self.paths.profiles);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (value, label) in category_pills(&profiles) {
+                ui.selectable_value(&mut self.filter, value, label);
             }
         });
         ui.add_space(8.0);
@@ -1168,7 +1205,7 @@ impl ArgbfyApp {
             return;
         }
 
-        let mut action: Option<(u8, String)> = None;
+        let mut action: Option<(CardAction, String)> = None;
         let gap = 12.0_f32;
         let avail = ui.available_width();
         let cols = profile_grid_columns(avail, gap);
@@ -1185,6 +1222,11 @@ impl ArgbfyApp {
             });
             ui.add_space(6.0_f32);
             for row in items.chunks(cols) {
+                // All cards of a row have equal heights.
+                let gradients = row
+                    .iter()
+                    .any(|p| matches!(p.effect, ProfileEffect::Gradient { .. }));
+                let size = egui::vec2(card_w, if gradients { 150.0 } else { 124.0 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for p in row {
@@ -1197,7 +1239,7 @@ impl ArgbfyApp {
                         let is_startup = startup
                             .as_deref()
                             .is_some_and(|s| s.eq_ignore_ascii_case(&p.name));
-                        profile_card(ui, p, card_w, custom, active, is_startup, &mut action);
+                        profile_card(ui, p, size, custom, active, is_startup, &mut action);
                     }
                 });
                 ui.add_space(gap);
@@ -1207,14 +1249,15 @@ impl ArgbfyApp {
 
         if let Some((kind, name)) = action {
             match kind {
-                0 => self.send(Command::ApplyProfile {
+                CardAction::Apply => self.send(Command::ApplyProfile {
                     name,
                     luminosity: Some(self.luminosity),
                     curve: self.curve,
                     target: Target::All,
                 }),
-                1 => self.set_startup_profile(Some(name)),
-                _ => match delete_profile(&name) {
+                CardAction::SetStartup => self.set_startup_profile(Some(name)),
+                CardAction::Animate(on) => self.set_animation(&name, on),
+                CardAction::Delete => match delete_profile(&name) {
                     Ok(_) => {
                         self.profiles = list_profiles_in(&self.paths.profiles);
                         self.info(format!("Deleted profile '{name}'"));
@@ -1643,15 +1686,14 @@ pub fn profile_grid_columns(avail: f32, gap: f32) -> usize {
 fn profile_card(
     ui: &mut egui::Ui,
     p: &Profile,
-    width: f32,
+    size: egui::Vec2,
     custom: bool,
     active: bool,
     is_startup: bool,
-    action: &mut Option<(u8, String)>,
+    action: &mut Option<(CardAction, String)>,
 ) {
     let pad = 10.0;
-    let height = 124.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     // The card is painted, so give screen readers its text.
     resp.widget_info(|| {
         let mut text = p.name.clone();
@@ -1680,7 +1722,7 @@ fn profile_card(
     );
 
     // Top: full-width rounded preview banner.
-    let inner_w = (width - pad * 2.0).max(20.0);
+    let inner_w = (size.x - pad * 2.0).max(20.0);
     let banner =
         egui::Rect::from_min_size(rect.min + egui::vec2(pad, pad), egui::vec2(inner_w, 36.0));
     let preview = p.preview_palette();
@@ -1734,6 +1776,28 @@ fn profile_card(
         painter.galley(egui::pos2(right, mid_y + 2.0), g, OK);
     }
 
+    if let ProfileEffect::Gradient { animate, .. } = &p.effect {
+        let row = egui::Rect::from_min_size(
+            egui::pos2(banner.left(), mid_y + 22.0),
+            egui::vec2(inner_w, 22.0),
+        );
+        let mut on = *animate;
+        // A child Ui does not move the position of the next card.
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let resp = child.checkbox(&mut on, "Animate");
+        resp.widget_info(|| {
+            let text = format!("Animate {}", p.name);
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, text)
+        });
+        if resp.on_hover_text(ANIMATE_HINT).changed() {
+            *action = Some((CardAction::Animate(on), p.name.clone()));
+        }
+    }
+
     // Bottom: action buttons.
     let btn_top = rect.bottom() - pad - 24.0;
     let btn_rect = egui::Rect::from_min_max(
@@ -1748,7 +1812,7 @@ fn profile_card(
     child.spacing_mut().item_spacing.x = 6.0;
     // The buttons of all cards have equal text. Add the profile name for screen
     // readers.
-    let mut button = |button: egui::Button<'_>, verb: &str, kind: u8| {
+    let mut button = |button: egui::Button<'_>, verb: &str, kind: CardAction| {
         let resp = child.add(button);
         resp.widget_info(|| {
             let text = format!("{verb} {}", p.name);
@@ -1759,10 +1823,14 @@ fn profile_card(
         }
     };
     let apply = egui::Button::new(RichText::new("Apply").color(Color32::WHITE)).fill(ACCENT);
-    button(apply, "Apply", 0);
-    button(egui::Button::new("Set startup"), "Set startup profile", 1);
+    button(apply, "Apply", CardAction::Apply);
+    button(
+        egui::Button::new("Set startup"),
+        "Set startup profile",
+        CardAction::SetStartup,
+    );
     if custom {
-        button(egui::Button::new("Delete"), "Delete", 2);
+        button(egui::Button::new("Delete"), "Delete", CardAction::Delete);
     }
 }
 
@@ -2601,15 +2669,49 @@ mod tests {
         }
 
         fn frame(&mut self) -> egui::FullOutput {
+            self.frame_with(Vec::new())
+        }
+
+        fn frame_with(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1120.0, 2000.0),
                 )),
                 system_theme: Some(egui::Theme::Light),
+                events,
                 ..Default::default()
             };
             self.ctx.clone().run(input, |ctx| self.app.frame(ctx))
+        }
+
+        /// Center of the widget with this screen reader label.
+        fn find(&mut self, label: &str) -> Option<egui::Pos2> {
+            self.ctx.enable_accesskit();
+            self.frame();
+            let update = self.frame().platform_output.accesskit_update.unwrap();
+            let node = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))?;
+            let b = node.1.bounds()?;
+            Some(egui::pos2(
+                ((b.x0 + b.x1) / 2.0) as f32,
+                ((b.y0 + b.y1) / 2.0) as f32,
+            ))
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = self.find(label).unwrap_or_else(|| panic!("no '{label}'"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            self.frame_with(vec![egui::Event::PointerMoved(pos)]);
+            self.frame_with(vec![button(true)]);
+            self.frame_with(vec![button(false)]);
         }
     }
 
@@ -2858,5 +2960,89 @@ mod tests {
                 egui::UserAttentionType::Informational
             ))
         );
+    }
+
+    #[test]
+    fn animate_checkbox_saves_the_setting_and_tells_the_daemon() {
+        let mut rig = Rig::new("animate");
+        let dir = rig.app.paths.profiles.clone();
+        rig.app.tab = Tab::Profiles;
+        rig.app.profile_search = "sunset".into();
+        let animates = || {
+            matches!(
+                argbfy_core::profile::find_profile_in(&dir, "sunset")
+                    .unwrap()
+                    .effect,
+                ProfileEffect::Gradient { animate: true, .. }
+            )
+        };
+        let changed = Command::ProfileChanged {
+            name: "sunset".into(),
+        };
+        for want in [true, false] {
+            rig.click("Animate sunset");
+            assert_eq!(animates(), want);
+            let sent: Vec<Command> = rig.commands.try_iter().map(|(_, c)| c).collect();
+            assert_eq!(
+                sent.iter().filter(|c| **c == changed).count(),
+                1,
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_gradient_card_and_no_other_card_has_the_animate_checkbox() {
+        let mut rig = Rig::new("animate-all");
+        rig.app.tab = Tab::Profiles;
+        for p in builtin_profiles() {
+            rig.app.profile_search = p.name.clone();
+            let gradient = matches!(p.effect, ProfileEffect::Gradient { .. });
+            let found = rig.find(&format!("Animate {}", p.name)).is_some();
+            assert_eq!(found, gradient, "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn studio_gradient_uses_the_animate_checkbox() {
+        let mut rig = Rig::new("animate-studio");
+        rig.app.studio_mode = StudioMode::Gradient;
+        rig.click("Animate");
+        rig.click("Apply gradient");
+        let animated = rig
+            .commands
+            .try_iter()
+            .any(|(_, c)| matches!(c, Command::ApplyGradient { animate: true, .. }));
+        assert!(animated);
+        rig.click("Save");
+        let saved = saved_profile_name(&rig.app.paths.profiles, "my-gradient").unwrap();
+        let p = argbfy_core::profile::find_profile_in(&rig.app.paths.profiles, &saved).unwrap();
+        assert!(matches!(
+            p.effect,
+            ProfileEffect::Gradient { animate: true, .. }
+        ));
+    }
+
+    #[test]
+    fn animate_checkboxes_do_not_move_the_cards() {
+        let mut rig = Rig::new("animate-grid");
+        rig.app.tab = Tab::Profiles;
+        rig.app.filter = Some(ProfileCategory::Neon);
+        let first_row: Vec<Profile> = group_profiles(&rig.app.profiles)
+            .into_iter()
+            .find(|(c, _)| *c == ProfileCategory::Neon)
+            .unwrap()
+            .1
+            .into_iter()
+            .take(3)
+            .collect();
+        let apply: Vec<egui::Pos2> = first_row
+            .iter()
+            .map(|p| rig.find(&format!("Apply {}", p.name)).unwrap())
+            .collect();
+        assert_eq!(apply[0].y, apply[1].y);
+        assert_eq!(apply[1].y, apply[2].y);
+        let (a, b) = (apply[1].x - apply[0].x, apply[2].x - apply[1].x);
+        assert!(a > 200.0 && (a - b).abs() < 1.0, "{apply:?}");
     }
 }
