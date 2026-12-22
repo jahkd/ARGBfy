@@ -1,4 +1,5 @@
 # Toolchain for `scripts/check.sh --full`. It runs Clippy for one target.
+# CodeQL also uses it, because it needs the source of the standard library.
 FROM rust:latest
 RUN dpkg --add-architecture armhf \
  && apt-get update \
@@ -7,7 +8,7 @@ RUN dpkg --add-architecture armhf \
       libudev-dev libxkbcommon-dev libwayland-dev \
       libudev-dev:armhf libx11-dev:armhf libxkbcommon-dev:armhf libwayland-dev:armhf \
  && rm -rf /var/lib/apt/lists/* \
- && rustup component add clippy \
+ && rustup component add clippy rust-src \
  && rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu armv7-unknown-linux-gnueabihf
 ENV CARGO_TARGET_DIR=/target \
     CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \

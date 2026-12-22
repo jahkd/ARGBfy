@@ -66,27 +66,56 @@ copy_sources() {
     | tar --null --ignore-failed-read -T - -cf - | tar -xf - -C "${WORK}/src"
 }
 
+# CodeQL reads the macros of the standard library only when its source is present.
+# A distribution package of Rust does not have it. The check container does.
+rust_database() {
+  local bundle
+  bundle="$(dirname "$(readlink -f "$(command -v "$1")")")"
+  docker run --rm --entrypoint sh -v "${bundle}:${bundle}:ro" -v "${WORK}:${WORK}" \
+    -v argbfy-check-registry:/usr/local/cargo/registry argbfy-check -c '
+      "$1/codeql" database create "$2/db-rust" --language=rust \
+        --build-mode=none --source-root="$2/src" --threads=0
+      status=$?
+      chown -R "$3" "$2/db-rust" "$2/src"
+      exit "${status}"
+    ' sh "${bundle}" "${WORK}" "$(id -u):$(id -g)"
+}
+
 # Use the same query suites as the GitHub CodeQL default setup.
 codeql_scan() {
   local language="$1" codeql="${CODEQL:-codeql}"
-  "${codeql}" database create "${WORK}/db-${language}" --language="${language}" \
-    --build-mode=none --source-root="${WORK}/src" --threads=0 || return 1
+  if [ "${language}" = rust ]; then
+    rust_database "${codeql}" || return 1
+  else
+    "${codeql}" database create "${WORK}/db-${language}" --language="${language}" \
+      --build-mode=none --source-root="${WORK}/src" --threads=0 || return 1
+  fi
   "${codeql}" database analyze "${WORK}/db-${language}" \
     "codeql/${language}-queries:codeql-suites/${language}-code-scanning.qls" \
     --format=sarif-latest --output="${WORK}/${language}.sarif" --threads=0 || return 1
-  python3 -I - "${WORK}/${language}.sarif" <<'PYEND'
-import json, sys
+  python3 -I - "${WORK}/${language}.sarif" "${WORK}/src" <<'PYEND'
+import json, pathlib, sys
 
 # Reviewed false positives: (rule, file). The STE linter reads Markdown. It does not sanitize HTML.
 ACCEPTED = {("py/bad-tag-filter", "scripts/ste-lint.py")}
+# The unit tests use invented passwords.
+TEST_ONLY = {"rust/hard-coded-cryptographic-value"}
+
+def in_unit_tests(path, line):
+    lines = (pathlib.Path(sys.argv[2]) / path).read_text(encoding="utf-8").splitlines()
+    return "#[cfg(test)]" in lines[:line]
+
 found = []
 for run in json.load(open(sys.argv[1], encoding="utf-8"))["runs"]:
     for result in run["results"]:
         place = result["locations"][0]["physicalLocation"]
         path = place["artifactLocation"]["uri"]
-        if (result["ruleId"], path) not in ACCEPTED:
-            line = place.get("region", {}).get("startLine", 0)
-            found.append(f"{path}:{line}: {result['ruleId']}: {result['message']['text']}")
+        line = place.get("region", {}).get("startLine", 0)
+        text = f"{path}:{line}: {result['ruleId']}: {result['message']['text']}"
+        if result["ruleId"] in TEST_ONLY and in_unit_tests(path, line):
+            print("accepted:", text)
+        elif (result["ruleId"], path) not in ACCEPTED:
+            found.append(text)
 print("\n".join(found))
 sys.exit(1 if found else 0)
 PYEND
@@ -116,7 +145,6 @@ codeql_gates() {
 
 cross_gates() {
   local target
-  gate "check container" docker build -q -t argbfy-check -f scripts/check.Dockerfile scripts
   for target in x86_64-unknown-linux-gnu x86_64-pc-windows-gnu i686-pc-windows-gnu armv7-unknown-linux-gnueabihf; do
     gate "clippy ${target}" cross_clippy "${target}"
   done
@@ -133,6 +161,8 @@ if [ "${MODE}" != "quick" ]; then
   gate "cargo audit" audit_dependencies &
 fi
 if [ "${MODE}" = "full" ]; then
+  # Both groups use the container.
+  gate "check container" docker build -q -t argbfy-check -f scripts/check.Dockerfile scripts
   codeql_gates &
   cross_gates &
 fi
