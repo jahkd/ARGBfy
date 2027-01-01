@@ -19,6 +19,7 @@ The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.
   - Network: Twinkly and the OpenRGB bridge.
   - Programs that use the OpenRGB SDK server of the daemon.
 - **Setup did not close the ARGBfy window before an upgrade.**
+- **The D-Bus library of the Linux tray had four security problems.** ARGBfy now uses `zbus` 5.19.3 and `zvariant` 5.15.3.
 
 ## [1.4.0] - 2026-12-22
 
