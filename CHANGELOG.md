@@ -4,7 +4,7 @@ This file lists the notable changes in each ARGBfy release.
 It uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - 2027-01-02
 
 ### Added
 - **Tray icon on Windows.** It has the same menu as on Linux. `argbfy-gui` starts it, and the login entry starts it too.

@@ -64,10 +64,10 @@ The packages need glibc 2.34 or newer. Examples: RHEL 9, Rocky Linux 9, AlmaLinu
 
 ```bash
 # Debian, Ubuntu
-sudo apt install ./argbfy_1.4.0_amd64.deb
+sudo apt install ./argbfy_1.5.0_amd64.deb
 
 # Fedora
-sudo dnf install ./argbfy-1.4.0-1.x86_64.rpm
+sudo dnf install ./argbfy-1.5.0-1.x86_64.rpm
 
 # Archive
 tar -xzf argbfy-linux-x86_64.tar.gz
@@ -80,9 +80,9 @@ The `.deb` and `.rpm` packages install the binaries in `/usr/bin`, the udev rule
 To run the AppImage:
 
 ```bash
-chmod +x argbfy-1.4.0-linux-x86_64.AppImage
-./argbfy-1.4.0-linux-x86_64.AppImage             # opens the GUI
-./argbfy-1.4.0-linux-x86_64.AppImage --cli list  # runs the CLI
+chmod +x argbfy-1.5.0-linux-x86_64.AppImage
+./argbfy-1.5.0-linux-x86_64.AppImage             # opens the GUI
+./argbfy-1.5.0-linux-x86_64.AppImage --cli list  # runs the CLI
 ```
 
 ### Windows
