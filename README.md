@@ -255,3 +255,11 @@ The updater does not change a package-managed installation (`/usr/bin`) or an Ap
 - [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
+
+## Maintainer
+
+[Jahanzaib Durrani](https://github.com/jahkd) plans and maintains ARGBfy. Jahanzaib is co-founder of a stealth startup, and head of planning and development there. The work covers system architecture, forward deployed engineering, security, embedded systems, and the direction of coding agents. [The page about the maintainer](https://github.com/jahkd/TapKVM/blob/main/docs/MAINTAINER.md) has the evidence for each role.
+
+Jahanzaib also maintains [TapKVM](https://github.com/jahkd/TapKVM), a self-hosted IP KVM.
+
+Website: [jahanzaibdurrani.com](https://jahanzaibdurrani.com). Email: [me@jahanzaibdurrani.com](mailto:me@jahanzaibdurrani.com).
