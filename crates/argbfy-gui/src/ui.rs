@@ -1571,7 +1571,7 @@ impl ArgbfyApp {
                 let label = if cfg!(target_os = "linux") {
                     "Start ARGBfy minimized to the top-bar tray on login"
                 } else {
-                    "Start the ARGBfy daemon at login"
+                    "Start the ARGBfy daemon and the tray icon at login"
                 };
                 if ui.checkbox(&mut auto, label).changed() {
                     match system::set_autostart(&self.paths, auto) {

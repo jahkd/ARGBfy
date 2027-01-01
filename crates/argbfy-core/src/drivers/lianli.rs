@@ -345,6 +345,11 @@ impl RgbController for LianLiController {
         Ok(())
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        self.fans_sent = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         check_zone(&self.zones, zone_idx)?;
         let count = self.zones[zone_idx].leds_count.min(colors.len());
@@ -503,5 +508,12 @@ mod tests {
         assert!(!LianLiDriver.matches(&test_device(LIANLI_VID, 0xA103, 1, 0x0001, 0x06)));
         assert!(!LianLiDriver.matches(&test_device(LIANLI_VID, 0xA200, 1, 0xFF72, 0xA1)));
         assert!(!LianLiDriver.matches(&test_device(0x0416, 0x7373, 2, 0, 0)));
+    }
+
+    #[test]
+    fn reacquire_sends_the_fan_counts_again() {
+        let (mut ctrl, handle) = open(0xA100, "LianLi-UNI FAN-SL-v1.8 ");
+        use crate::drivers::peripheral::test_util::assert_reacquire_sends_the_mode_again;
+        assert_reacquire_sends_the_mode_again(&mut ctrl, &|| handle.recorded_writes());
     }
 }

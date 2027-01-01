@@ -2,6 +2,8 @@
 
 use crate::color::Rgb;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -249,6 +251,13 @@ pub trait RgbController: Send {
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()>;
 
+    /// Forget the mode that this driver set before. The next update then sends the
+    /// mode again. A driver that sends a mode one time only must override this
+    /// function, because another program or the firmware can change the mode.
+    fn reacquire(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Set the colors of some zones. A controller that sends all zones in one
     /// update must override this function, so it sends the update one time only.
     fn set_zones(&mut self, zones: &[(usize, Vec<Rgb>)]) -> Result<()> {
@@ -297,6 +306,47 @@ pub trait RgbController: Send {
             active_mode: self.active_mode(),
             total_leds: self.total_leds(),
         }
+    }
+}
+
+/// Calls [`RgbController::reacquire`] before a lighting command.
+///
+/// A slider sends many commands in a short time. The mode packets are slow on some
+/// controllers, so they go out at most one time each second.
+#[derive(Debug, Clone, Default)]
+pub struct ModeKeeper {
+    /// Time of the last `reacquire`.
+    last: HashMap<usize, Instant>,
+    /// Time of the last frame of a stream.
+    frames: HashMap<usize, Instant>,
+}
+
+impl ModeKeeper {
+    const INTERVAL: Duration = Duration::from_secs(1);
+
+    /// `index` is the position of `ctrl` in the controller list.
+    pub fn before_command(&mut self, index: usize, ctrl: &mut dyn RgbController, now: Instant) {
+        let last = self.last.get(&index);
+        if last.is_none_or(|t| now.duration_since(*t) >= Self::INTERVAL) {
+            self.last.insert(index, now);
+            // The next write reports an error, so ignore it here.
+            let _ = ctrl.reacquire();
+        }
+    }
+
+    /// Use this before each frame of a program that streams colors. The mode goes out
+    /// only with the first frame after a pause, so a stream does not flicker.
+    pub fn before_frame(&mut self, index: usize, ctrl: &mut dyn RgbController, now: Instant) {
+        let last = self.frames.insert(index, now);
+        if last.is_none_or(|t| now.duration_since(t) >= Self::INTERVAL) {
+            self.before_command(index, ctrl, now);
+        }
+    }
+
+    /// The controller list changed, so the positions are not valid.
+    pub fn clear(&mut self) {
+        self.last.clear();
+        self.frames.clear();
     }
 }
 

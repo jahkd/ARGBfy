@@ -4,6 +4,7 @@ use argbfy_core::color::Rgb;
 use argbfy_core::controller::{
     ControllerError, DeviceInfo, DeviceType, Mode, Result, RgbController, Zone, ZoneType,
 };
+use argbfy_core::dynamic_lighting::{DynamicLighting, LightingStore};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,11 +18,17 @@ pub enum Call {
 pub struct Log {
     calls: Arc<Mutex<Vec<Call>>>,
     failing: Arc<Mutex<bool>>,
+    reacquired: Arc<Mutex<usize>>,
 }
 
 impl Log {
     pub fn calls(&self) -> usize {
         self.calls.lock().unwrap().len()
+    }
+
+    /// Number of calls to `reacquire`. The list of calls does not contain them.
+    pub fn reacquired(&self) -> usize {
+        *self.reacquired.lock().unwrap()
     }
 
     pub fn take(&self) -> Vec<Call> {
@@ -139,8 +146,68 @@ impl RgbController for MockCtrl {
         self.log
             .add(Call::Mode(self.modes[idx].name.clone(), color, pct))
     }
+    fn reacquire(&mut self) -> Result<()> {
+        *self.log.reacquired.lock().unwrap() += 1;
+        Ok(())
+    }
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         self.active = 0;
         self.log.add(Call::Leds(zone_idx, colors.to_vec()))
+    }
+}
+
+/// Dynamic Lighting settings with one device, which has the USB ID of `MockCtrl`.
+#[derive(Clone)]
+pub struct MemoryLighting {
+    value: Arc<Mutex<Option<u32>>>,
+    /// Each change fails.
+    broken: Arc<Mutex<bool>>,
+    record: std::path::PathBuf,
+}
+
+const LIGHTING_DEVICE: &str = "HID#VID_0001&PID_0002#1";
+
+impl MemoryLighting {
+    pub fn new(name: &str, value: u32) -> Self {
+        let file = format!("argbfy-takeover-{name}-{}.json", std::process::id());
+        let record = std::env::temp_dir().join(file);
+        let _ = std::fs::remove_file(&record);
+        Self {
+            value: Arc::new(Mutex::new(Some(value))),
+            broken: Arc::default(),
+            record,
+        }
+    }
+
+    pub fn lighting(&self) -> DynamicLighting {
+        DynamicLighting::new(Box::new(self.clone()), self.record.clone())
+    }
+
+    pub fn value(&self) -> Option<u32> {
+        *self.value.lock().unwrap()
+    }
+
+    pub fn set_broken(&self, broken: bool) {
+        *self.broken.lock().unwrap() = broken;
+    }
+
+    pub fn set(&self, value: u32) {
+        *self.value.lock().unwrap() = Some(value);
+    }
+}
+
+impl LightingStore for MemoryLighting {
+    fn devices(&self) -> std::io::Result<Vec<String>> {
+        Ok(vec![LIGHTING_DEVICE.to_string()])
+    }
+    fn switch(&self, device: Option<&str>) -> std::io::Result<Option<u32>> {
+        Ok(device.map_or(Some(1), |_| self.value()))
+    }
+    fn set_switch(&self, _device: &str, value: Option<u32>) -> std::io::Result<()> {
+        if *self.broken.lock().unwrap() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        *self.value.lock().unwrap() = value;
+        Ok(())
     }
 }

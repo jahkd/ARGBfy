@@ -1,9 +1,9 @@
 //! Windows: start the ARGBfy daemon at login.
 //!
-//! Windows has no systemd and no tray process. The installer's startup entry
-//! runs `argbfy-gui --minimized`. That call starts `argbfy.exe daemon` in the
-//! background, so the startup profile is applied at login and the daemon's
-//! hotplug watcher applies it again after resume or a USB reconnect.
+//! Windows has no systemd. The startup entry of the installer runs
+//! `argbfy-gui --minimized`. That call starts `argbfy.exe daemon` in the
+//! background and shows the tray icon. The daemon applies the startup profile at
+//! login. Its hotplug watcher applies it again after a resume or a USB reconnect.
 
 use argbfy_core::ipc::daemon_present;
 use std::os::windows::process::CommandExt;
@@ -46,4 +46,19 @@ pub fn ensure_daemon_running() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// Run `argbfy.exe` without a console window. An error contains its message.
+pub fn run_cli(args: &[&str]) -> Result<(), String> {
+    let cli = cli_path().ok_or("argbfy.exe is not in the same folder as argbfy-gui.exe")?;
+    let output = std::process::Command::new(cli)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot start argbfy.exe: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
 }

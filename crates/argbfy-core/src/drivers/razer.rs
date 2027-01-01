@@ -450,6 +450,14 @@ impl RazerProtocol {
         ))
     }
 
+    /// Some devices accept colors only in the software mode.
+    fn start_software_mode(&mut self) -> Result<()> {
+        if matches!(self.device.pid, 0x0068 | 0x0F07 | 0x0F26) {
+            self.send(0x00, 0x04, &[0x03, 0x00])?;
+        }
+        Ok(())
+    }
+
     /// Wait between two reports.
     fn pause() {
         std::thread::sleep(Duration::from_millis(1));
@@ -554,6 +562,11 @@ impl RazerProtocol {
 }
 
 impl Protocol for RazerProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.restore_brightness = true;
+        self.start_software_mode()
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         if self.restore_brightness {
             self.write_brightness(100)?;
@@ -661,11 +674,7 @@ fn open_device(
 
     match device.matrix {
         Matrix::Argb => protocol.write_sizes()?,
-        // These devices accept colors only in the software mode.
-        _ if matches!(device.pid, 0x0068 | 0x0F07 | 0x0F26) => {
-            protocol.send(0x00, 0x04, &[0x03, 0x00])?;
-        }
-        _ => {}
+        _ => protocol.start_software_mode()?,
     }
 
     let effect = |name, value, color| {
@@ -732,6 +741,11 @@ impl KrakenV3Protocol {
 }
 
 impl Protocol for KrakenV3Protocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.direct = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         if !self.direct {
             self.send(&[0x01, 0x00, 0x0F, 0x08])?;
@@ -788,7 +802,9 @@ fn open_kraken_v3(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivers::peripheral::test_util::{hid_info, padded};
+    use crate::drivers::peripheral::test_util::{
+        assert_reacquire_sends_the_mode_again, hid_info, padded,
+    };
     use crate::transport::{MockHidHandle, MockHidTransport};
     use std::collections::HashSet;
 
@@ -1152,5 +1168,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reacquire_starts_the_software_mode_and_restores_the_brightness() {
+        let (mut ctrl, handle) = open(0x0F26);
+        ctrl.set_all_leds(&[RED; 10]).unwrap();
+        handle.state.lock().unwrap().feature_writes.clear();
+        ctrl.reacquire().unwrap();
+        ctrl.set_all_leds(&[RED; 10]).unwrap();
+        let writes = handle.recorded_feature_writes();
+        assert_eq!(writes[0], report(0x1F, 2, 0x00, 0x04, &[3, 0]));
+        assert_eq!(writes[1], report(0x1F, 3, 0x0F, 0x04, &[0, LED_ZERO, 255]));
+    }
+
+    #[test]
+    fn reacquire_sends_the_direct_mode_of_the_kraken_v3_again() {
+        let dev = hid_info("/dev/hidraw1", (RAZER_VID, 0x0549), 3, 0x0C, 1);
+        let handle = MockHidHandle::new();
+        let mut tr = MockHidTransport::new();
+        tr.add_device(dev.clone(), handle.clone());
+        let mut ctrl = RazerChromaDriver.open(&dev, &tr).unwrap();
+        assert_reacquire_sends_the_mode_again(ctrl.as_mut(), &|| handle.recorded_writes());
     }
 }

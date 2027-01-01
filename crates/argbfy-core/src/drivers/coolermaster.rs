@@ -255,6 +255,11 @@ impl RgbController for CoolerMasterController {
         Ok(())
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        self.in_direct = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         check_zone(&self.zones, zone_idx)?;
         let count = self.zones[zone_idx].leds_count.min(colors.len());
@@ -400,5 +405,19 @@ mod tests {
             let dev = test_device(COOLERMASTER_VID, pid, iface, page, usage);
             assert_eq!(CoolerMasterDriver.matches(&dev), want);
         }
+    }
+
+    #[test]
+    fn reacquire_sends_the_direct_mode_again() {
+        let (mut ctrl, handle) = open(FW_0028);
+        let colors = [Rgb::new(1, 2, 3)];
+        ctrl.set_zone_leds(0, &colors).unwrap();
+        ctrl.set_zone_leds(0, &colors).unwrap();
+        ctrl.reacquire().unwrap();
+        ctrl.set_zone_leds(0, &colors).unwrap();
+        let start = pkt(&[0x80, 0x01, 0x01, 0x02]);
+        let writes = handle.recorded_writes();
+        let starts: Vec<bool> = writes.iter().map(|w| *w == start).collect();
+        assert_eq!(starts, [true, false, false, true, false]);
     }
 }

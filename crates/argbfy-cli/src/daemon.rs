@@ -5,16 +5,19 @@ use crate::lighting::{
     apply_lighting, device_keys, resize_and_persist, ActionList, Controllers, Level, Lighting,
     Replay,
 };
+use crate::takeover::Takeover;
 use argbfy_core::color::LuminosityCurve;
 use argbfy_core::config::AppConfig;
-use argbfy_core::controller::{DeviceSnapshot, RgbController};
+use argbfy_core::controller::{DeviceSnapshot, ModeKeeper, RgbController};
 use argbfy_core::drivers::DriverRegistry;
+use argbfy_core::dynamic_lighting::{DynamicLighting, UsbId};
 use argbfy_core::hotplug::{EndpointRetrier, ResourceWatcher, WatchTransports};
 use argbfy_core::ipc::{daemon_present_at, request_has_token, DaemonRequest, DaemonResponse};
 use argbfy_core::transport::HidApiTransport;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +95,11 @@ struct Daemon {
     active_profile: Option<String>,
     active_luminosity: u8,
     view: Arc<Mutex<StatusView>>,
+    mode_keeper: ModeKeeper,
+    /// Windows only. `None` on the other systems and in most tests.
+    takeover: Option<Takeover>,
+    /// An OpenRGB SDK client changed the colors after the last command.
+    sdk_colors: Arc<AtomicBool>,
 }
 
 fn ok(message: impl Into<String>, warnings: Vec<String>) -> DaemonResponse {
@@ -99,6 +107,16 @@ fn ok(message: impl Into<String>, warnings: Vec<String>) -> DaemonResponse {
         message: message.into(),
         warnings,
     }
+}
+
+/// USB IDs of the local controllers in `indices`.
+pub fn usb_ids(ctrls: &[Box<dyn RgbController>], indices: &[usize]) -> Vec<UsbId> {
+    indices
+        .iter()
+        .filter_map(|&i| ctrls.get(i))
+        .filter(|c| !is_network(c.as_ref()))
+        .map(|c| (c.info().vendor_id, c.info().product_id))
+        .collect()
 }
 
 const ABSENT_DEVICE: &str = "the controller of a lighting action is not connected";
@@ -117,6 +135,9 @@ impl Daemon {
             endpoints: EndpointRetrier::new(),
             active_profile: None,
             view: Arc::default(),
+            mode_keeper: ModeKeeper::default(),
+            takeover: None,
+            sdk_colors: Arc::default(),
         };
         daemon.watch_endpoints();
         daemon.reconcile();
@@ -158,6 +179,72 @@ impl Daemon {
             }
             _ => {}
         }
+        if let Some(t) = &mut self.takeover {
+            t.schedule(Instant::now());
+        }
+        self.reconcile();
+    }
+
+    /// Take the controllers from Windows Dynamic Lighting after a command.
+    fn claim(&mut self, ctrls: &[Box<dyn RgbController>], indices: &[usize]) -> Vec<String> {
+        self.sdk_colors.store(false, Ordering::SeqCst);
+        let allowed = self.config.take_dynamic_lighting;
+        self.takeover.as_mut().map_or_else(Vec::new, |t| {
+            t.claim(&usb_ids(ctrls, indices), allowed, Instant::now())
+        })
+    }
+
+    /// Check Windows Dynamic Lighting between the commands.
+    fn watch_dynamic_lighting(&mut self) {
+        let Some(t) = &mut self.takeover else {
+            return;
+        };
+        let ids = {
+            let ctrls = lock(&self.ctrls);
+            usb_ids(&ctrls, &self.actions.controlled(&ctrls))
+        };
+        t.watch(&ids, self.config.take_dynamic_lighting, Instant::now());
+    }
+
+    /// Send the lighting of the local controllers again when it is time.
+    fn reassert_if_due(&mut self) {
+        let due = self
+            .takeover
+            .as_mut()
+            .is_some_and(|t| t.take_due(Instant::now()));
+        if due {
+            self.reassert();
+        }
+    }
+
+    fn reassert(&mut self) {
+        let shared = Arc::clone(&self.ctrls);
+        let mut ctrls = lock(&shared);
+        let local: Vec<usize> = self
+            .actions
+            .controlled(&ctrls)
+            .into_iter()
+            .filter(|&i| !is_network(ctrls[i].as_ref()))
+            .collect();
+        for &i in &local {
+            // The next write reports an error, so ignore it here.
+            let _ = ctrls[i].reacquire();
+        }
+        // The next colors of an OpenRGB SDK client go out with the mode. Do not
+        // replace its colors.
+        if self.sdk_colors.load(Ordering::SeqCst) {
+            return;
+        }
+        // The next frame of a full animation sends all colors. Do not restart it.
+        if self.animator.is_running() && self.actions.animation_plan(&ctrls).complete {
+            return;
+        }
+        drop(ctrls);
+        self.animator.stop();
+        let mut ctrls = lock(&shared);
+        let replay = self.actions.replay(&mut ctrls, |i| local.contains(&i));
+        self.note_results(&ctrls, &replay.succeeded, &replay.failed);
+        drop(ctrls);
         self.reconcile();
     }
 
@@ -205,6 +292,14 @@ impl Daemon {
         }
     }
 
+    /// Another program or the firmware can have changed the mode.
+    fn keep_mode(&mut self, ctrls: &mut Controllers, targets: &[usize]) {
+        let now = Instant::now();
+        for &i in targets {
+            self.mode_keeper.before_command(i, ctrls[i].as_mut(), now);
+        }
+    }
+
     /// Apply a lighting command and add it to the action list.
     fn apply(
         &mut self,
@@ -224,6 +319,10 @@ impl Daemon {
 
         let shared = Arc::clone(&self.ctrls);
         let mut ctrls = lock(&shared);
+        let targets: Vec<usize> = (0..ctrls.len())
+            .filter(|&i| device.is_none_or(|d| d == i))
+            .collect();
+        self.keep_mode(&mut ctrls, &targets);
         let applied = match apply_lighting(&mut ctrls, &lighting, luminosity, curve, device, zone) {
             Ok(applied) => applied,
             Err(message) => return DaemonResponse::Error { message },
@@ -239,7 +338,9 @@ impl Daemon {
             curve,
         };
         self.actions.record(key, zone, lighting, level);
-        ok(applied.message, applied.warnings)
+        let mut warnings = applied.warnings;
+        warnings.extend(self.claim(&ctrls, &applied.succeeded));
+        ok(applied.message, warnings)
     }
 
     fn set_luminosity(&mut self, luminosity: u8, curve: LuminosityCurve) -> DaemonResponse {
@@ -270,6 +371,8 @@ impl Daemon {
                 .filter(|&i| is_network(ctrls[i].as_ref()) && backoff.is_waiting(i, now))
                 .collect()
         };
+        let targets = self.actions.controlled(&ctrls);
+        self.keep_mode(&mut ctrls, &targets);
         let mut replay = self.actions.replay(&mut ctrls, |i| !waiting.contains(&i));
         self.note_results(&ctrls, &replay.succeeded, &replay.failed);
         if replay.targeted > 0 && replay.succeeded.is_empty() {
@@ -288,6 +391,9 @@ impl Daemon {
             replay.warnings.push(ABSENT_DEVICE.to_string());
         }
         self.active_luminosity = luminosity;
+        replay
+            .warnings
+            .extend(self.claim(&ctrls, &replay.succeeded));
         ok(
             format!(
                 "Luminosity {luminosity}%: changed {} device(s)",
@@ -311,7 +417,10 @@ impl Daemon {
         }
         self.animator.stop();
         let replay = {
-            let mut ctrls = lock(&self.ctrls);
+            let shared = Arc::clone(&self.ctrls);
+            let mut ctrls = lock(&shared);
+            self.keep_mode(&mut ctrls, &users);
+            self.sdk_colors.store(false, Ordering::SeqCst);
             let replay = self.actions.replay(&mut ctrls, |i| users.contains(&i));
             self.note_results(&ctrls, &replay.succeeded, &replay.failed);
             replay
@@ -340,6 +449,8 @@ impl Daemon {
         // Close the old handles before the drivers open the same nodes.
         drop(std::mem::take(&mut *ctrls));
         lock(self.animator.backoff()).clear();
+        self.mode_keeper.clear();
+        self.sdk_colors.store(false, Ordering::SeqCst);
         *ctrls = (self.detect)(&self.config)?;
         let mut replay = self.actions.replay(&mut ctrls, |_| true);
         self.note_results(&ctrls, &replay.succeeded, &replay.failed);
@@ -500,9 +611,13 @@ impl Daemon {
             DaemonRequest::ReloadDevices => {
                 self.config = AppConfig::load_from(&self.config_path);
                 match self.redetect() {
-                    Ok(replay) => {
+                    Ok(mut replay) => {
                         watch = WatchUpdate::Rebaseline;
-                        let count = lock(&self.ctrls).len();
+                        let shared = Arc::clone(&self.ctrls);
+                        let ctrls = lock(&shared);
+                        let controlled = self.actions.controlled(&ctrls);
+                        replay.warnings.extend(self.claim(&ctrls, &controlled));
+                        let count = ctrls.len();
                         ok(format!("Reloaded {count} controller(s)"), replay.warnings)
                     }
                     Err(message) => {
@@ -661,6 +776,7 @@ pub fn run(
         eprintln!("warning: could not sync built-in profiles: {e}");
     }
     let mut daemon = Daemon::new(config, AppConfig::config_path(), Box::new(detect_direct))?;
+    daemon.takeover = DynamicLighting::system().map(Takeover::new);
     let registry = DriverRegistry::new();
     let probes = WatchTransportsOwned::new();
     let mut watcher = ResourceWatcher::new();
@@ -670,11 +786,13 @@ pub fn run(
         // A client write stops the software animation, so the animation does not
         // replace the client colors.
         let generation = daemon.animator.generation();
+        let sdk_colors = Arc::clone(&daemon.sdk_colors);
         match argbfy_core::openrgb_sdk::spawn_sdk_server_with_hook(
             port,
             Arc::clone(&daemon.ctrls),
             Arc::new(move || {
-                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                generation.fetch_add(1, Ordering::SeqCst);
+                sdk_colors.store(true, Ordering::SeqCst);
             }),
         ) {
             Ok(_) => println!("[daemon] OpenRGB SDK server listening on 127.0.0.1:{port}"),
@@ -735,12 +853,17 @@ pub fn run(
                 }
             }
             daemon.add_connected_endpoints();
+            daemon.watch_dynamic_lighting();
             if daemon.config.openrgb_sdk_server {
                 // An SDK client changes the controllers directly.
                 daemon.publish();
             }
         }
-        let wait = WATCH_INTERVAL.saturating_sub(last_watch.elapsed());
+        daemon.reassert_if_due();
+        let mut wait = WATCH_INTERVAL.saturating_sub(last_watch.elapsed());
+        if let Some(due) = daemon.takeover.as_ref().and_then(Takeover::next_due) {
+            wait = wait.min(due.saturating_duration_since(Instant::now()));
+        }
         let (mut stream, req) = match requests.recv_timeout(wait.max(Duration::from_millis(10))) {
             Ok(request) => request,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -836,7 +959,7 @@ fn write_resp(stream: &mut impl Write, resp: &DaemonResponse) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Call, Log, MockCtrl};
+    use crate::testing::{Call, Log, MemoryLighting, MockCtrl};
     use argbfy_core::color::Rgb;
 
     const RED: Rgb = Rgb { r: 255, g: 0, b: 0 };
@@ -923,6 +1046,84 @@ mod tests {
 
     fn leds(zone: usize, c: Rgb) -> Call {
         Call::Leds(zone, vec![c; 2])
+    }
+
+    #[test]
+    fn a_new_command_sends_the_mode_again() {
+        let (a, b) = (MockCtrl::usb("A"), MockCtrl::usb("B"));
+        let (log_a, log_b) = (log_of(&a), log_of(&b));
+        let mut t = Bench::new("reacquire", vec![a, b]);
+        t.ok(color(RED, None, None));
+        t.daemon.mode_keeper.clear();
+        t.ok(color(RED, Some(1), None));
+        assert_eq!((log_a.reacquired(), log_b.reacquired()), (1, 2));
+        t.daemon.mode_keeper.clear();
+        t.ok(luminosity(50));
+        t.ok(luminosity(40));
+        t.ok(luminosity(30));
+        // The steps of a slider send the mode one time only.
+        assert_eq!((log_a.reacquired(), log_b.reacquired()), (2, 3));
+    }
+
+    #[test]
+    fn a_command_takes_the_controller_from_dynamic_lighting_and_repeats() {
+        let a = MockCtrl::usb("A");
+        let log = log_of(&a);
+        let mut t = Bench::new("takeover", vec![a]);
+        let store = MemoryLighting::new("daemon", 1);
+        t.daemon.takeover = Some(Takeover::new(store.lighting()));
+        t.daemon.watch_dynamic_lighting();
+        assert_eq!(store.value(), Some(1), "no command, so no change");
+
+        let (_, warnings) = t.ok(color(RED, None, None));
+        assert!(warnings.is_empty());
+        assert_eq!(store.value(), Some(0));
+        assert_eq!(log.take(), [leds(0, RED)]);
+        t.daemon.reassert_if_due();
+        assert_eq!(log.calls(), 0, "too early");
+        t.daemon.reassert();
+        assert_eq!(log.take(), [leds(0, RED)]);
+        assert_eq!(log.reacquired(), 2);
+    }
+
+    #[test]
+    fn a_repeat_keeps_the_colors_of_an_sdk_client() {
+        let a = MockCtrl::usb("A");
+        let log = log_of(&a);
+        let mut t = Bench::new("repeat-sdk", vec![a]);
+        t.ok(color(RED, None, None));
+        log.take();
+        t.daemon.sdk_colors.store(true, Ordering::SeqCst);
+        t.daemon.reassert();
+        // The next colors of the client need the mode.
+        assert_eq!((log.calls(), log.reacquired()), (0, 2));
+        // After a rescan, the LEDs show the lighting of ARGBfy again.
+        t.daemon.rescan();
+        assert!(!t.daemon.sdk_colors.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_command_warns_when_the_user_does_not_permit_the_takeover() {
+        let mut t = Bench::new("permit", vec![MockCtrl::usb("A")]);
+        let store = MemoryLighting::new("permit", 1);
+        t.daemon.takeover = Some(Takeover::new(store.lighting()));
+        t.daemon.config.take_dynamic_lighting = false;
+        let (_, warnings) = t.ok(color(RED, None, None));
+        assert_eq!(warnings, [crate::takeover::WINDOWS_CONTROLS]);
+        assert_eq!(store.value(), Some(1));
+    }
+
+    #[test]
+    fn a_repeat_does_not_restart_a_full_animation() {
+        let a = MockCtrl::usb("A");
+        let log = log_of(&a);
+        let mut t = Bench::new("repeat-anim", vec![a]);
+        t.ok(profile("Candle Flicker", None));
+        let generation = t.daemon.animator.generation();
+        let before = generation.load(Ordering::SeqCst);
+        t.daemon.reassert();
+        assert_eq!(generation.load(Ordering::SeqCst), before);
+        assert_eq!(log.reacquired(), 2);
     }
 
     #[test]

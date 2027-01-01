@@ -9,7 +9,8 @@
 use crate::color::Rgb;
 use crate::config::OpenRgbBridgeEndpoint;
 use crate::controller::{
-    ColorMode, ControllerError, DeviceInfo, DeviceType, Mode, Result, RgbController, Zone, ZoneType,
+    ColorMode, ControllerError, DeviceInfo, DeviceType, Mode, ModeKeeper, Result, RgbController,
+    Zone, ZoneType,
 };
 use crate::drivers::DriverDescriptor;
 use crate::transport::{TcpStreamHandle, TcpTransport};
@@ -384,6 +385,7 @@ pub struct SdkSession {
     pub protocol: u32,
     /// All connections of one server share these colors.
     colors: SdkColors,
+    mode_keeper: ModeKeeper,
 }
 
 impl SdkSession {
@@ -548,6 +550,17 @@ pub fn handle_sdk_request_with_session(
     controllers: &mut [Box<dyn RgbController>],
 ) -> Option<Vec<u8>> {
     let index = hdr.dev_id as usize;
+    // Another program or the firmware can have changed the mode.
+    if let Some(ctrl) = controllers.get_mut(index) {
+        let (keeper, now) = (&mut session.mode_keeper, Instant::now());
+        match hdr.pkt_id {
+            PKT_SET_CUSTOM_MODE | PKT_UPDATE_MODE => {
+                keeper.before_command(index, ctrl.as_mut(), now);
+            }
+            id if changes_lighting(id) => keeper.before_frame(index, ctrl.as_mut(), now),
+            _ => {}
+        }
+    }
     match hdr.pkt_id {
         PKT_REQUEST_PROTOCOL_VERSION => {
             let client_ver = read_u32(payload, 0).unwrap_or(0);
@@ -710,6 +723,7 @@ pub fn spawn_sdk_server_with_hook(
             let session = SdkSession {
                 protocol: 0,
                 colors: colors.clone(),
+                mode_keeper: ModeKeeper::default(),
             };
             std::thread::spawn(move || handle_tcp_client(stream, ctrls, session, hook));
         }
@@ -1092,6 +1106,11 @@ impl RgbController for OpenRgbBridgeController {
         self.send_leds()
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        self.custom_mode_sent = false;
+        Ok(())
+    }
+
     /// Send one packet for all zones.
     fn set_all_leds(&mut self, colors: &[Rgb]) -> Result<()> {
         let fill = colors.last().copied().unwrap_or(Rgb::BLACK);
@@ -1194,11 +1213,26 @@ mod tests {
             .unwrap();
         let written = stream.written_bytes();
         assert!(written.windows(4).any(|w| w == OPENRGB_SDK_MAGIC));
+
+        // 5. The bridge sends the custom mode again only after a reacquire
+        let custom = encode_packet(0, PKT_SET_CUSTOM_MODE, &[]);
+        let count = || {
+            let bytes = stream.written_bytes();
+            bytes.windows(custom.len()).filter(|w| *w == custom).count()
+        };
+        let red = [Rgb::new(255, 0, 0); 4];
+        bridged[0].set_all_leds(&red).unwrap();
+        assert_eq!(count(), 1);
+        bridged[0].reacquire().unwrap();
+        bridged[0].set_all_leds(&red).unwrap();
+        bridged[0].set_all_leds(&red).unwrap();
+        assert_eq!(count(), 2);
     }
 
     /// Minimal controller that records every set_zone_leds call.
     struct RecordingCtrl {
         active: usize,
+        reacquired: Arc<Mutex<usize>>,
         log: Log,
         info: DeviceInfo,
         zones: Vec<Zone>,
@@ -1214,6 +1248,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let ctrl = RecordingCtrl {
             active: 0,
+            reacquired: Arc::default(),
             log: Log::default(),
             info: DeviceInfo {
                 driver: "test".into(),
@@ -1267,6 +1302,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("mode {m} {c:?} {b:?}"));
+            Ok(())
+        }
+        fn reacquire(&mut self) -> Result<()> {
+            *self.reacquired.lock().unwrap() += 1;
             Ok(())
         }
         fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
@@ -1326,6 +1365,28 @@ mod tests {
         let p = encode_update_leds_payload(&vec![Rgb::new(9, 9, 9); 65535]);
         handle_sdk_request(&hdr(0, PKT_UPDATE_LEDS, &p), &p, &mut ctrls);
         assert_eq!(*calls.lock().unwrap(), vec![(0, 4), (1, 6)]);
+    }
+
+    #[test]
+    fn sdk_client_sends_the_mode_again_only_at_the_start_of_a_stream() {
+        let (ctrl, _) = recording_ctrl(&[4]);
+        let reacquired = ctrl.reacquired.clone();
+        let mut ctrls: Vec<Box<dyn RgbController>> = vec![Box::new(ctrl)];
+        let mut session = SdkSession::default();
+        let p = zone_leds_payload(0, 4);
+        let mut send = |session: &mut SdkSession, id: u32, p: &[u8]| {
+            handle_sdk_request_with_session(session, &hdr(0, id, p), p, &mut ctrls);
+        };
+        send(&mut session, PKT_REQUEST_CONTROLLER_DATA, &[]);
+        assert_eq!(*reacquired.lock().unwrap(), 0, "not a lighting packet");
+        for _ in 0..3 {
+            send(&mut session, PKT_UPDATE_ZONE_LEDS, &p);
+        }
+        assert_eq!(*reacquired.lock().unwrap(), 1);
+        // Some clients select the mode before each frame.
+        send(&mut session, PKT_SET_CUSTOM_MODE, &[]);
+        send(&mut session, PKT_UPDATE_ZONE_LEDS, &p);
+        assert_eq!(*reacquired.lock().unwrap(), 1);
     }
 
     #[test]
@@ -1551,6 +1612,7 @@ mod tests {
         let mut s2 = SdkSession {
             protocol: 0,
             colors: s.colors.clone(),
+            ..Default::default()
         };
         send(
             &mut s2,

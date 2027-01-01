@@ -232,6 +232,9 @@ fn default_baud_rate() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn is_true(value: &bool) -> bool {
+    *value
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -308,6 +311,10 @@ pub struct AppConfig {
     /// Profile applied by 'argbfy daemon' at startup when no --profile flag is given.
     #[serde(default)]
     pub startup_profile: Option<String>,
+    /// Windows only: take the control of the devices that ARGBfy uses from Windows
+    /// Dynamic Lighting (default true). The file contains this setting only when it is false.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub take_dynamic_lighting: bool,
 }
 
 impl Default for AppConfig {
@@ -337,6 +344,7 @@ impl Default for AppConfig {
             openrgb_sdk_server: false,
             openrgb_sdk_port: default_openrgb_port(),
             startup_profile: None,
+            take_dynamic_lighting: true,
         }
     }
 }
@@ -529,6 +537,25 @@ fn is_private_dir(dir: &Path, uid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_lighting_setting_is_in_the_file_only_when_it_is_off() {
+        let mut cfg = AppConfig::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("take_dynamic_lighting"));
+        assert!(
+            toml::from_str::<AppConfig>(&text)
+                .unwrap()
+                .take_dynamic_lighting
+        );
+        cfg.take_dynamic_lighting = false;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(
+            !toml::from_str::<AppConfig>(&text)
+                .unwrap()
+                .take_dynamic_lighting
+        );
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("argbfy-{name}-{}", std::process::id()));

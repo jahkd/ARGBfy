@@ -489,6 +489,11 @@ fn with_gaps(colors: &[Rgb], gaps: &[usize]) -> Vec<Rgb> {
 }
 
 impl Protocol for HyperxProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.started = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         self.write(colors)?;
         self.started = true;
@@ -512,7 +517,9 @@ impl Protocol for HyperxProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivers::peripheral::test_util::{hid_info, padded};
+    use crate::drivers::peripheral::test_util::{
+        assert_reacquire_sends_the_mode_again, hid_info, padded,
+    };
     use crate::transport::{MockHidHandle, MockHidTransport};
 
     const C: Rgb = Rgb::new(1, 2, 3);
@@ -760,5 +767,16 @@ mod tests {
         assert!(HyperXDriver.open(&main, &tr).is_err());
         assert!(HyperXDriver.open(&vendor, &tr).is_ok());
         assert!(!HyperXDriver.matches(&hid_info("c", (KINGSTON, 0x16D7), 0, 1, 2)));
+    }
+
+    #[test]
+    fn reacquire_sends_the_brightness_again() {
+        let pids = MODELS
+            .iter()
+            .filter(|m| matches!(m.family, Family::OriginsCore | Family::Eve1800));
+        for m in pids {
+            let (mut ctrl, handle) = controller(m.pid);
+            assert_reacquire_sends_the_mode_again(ctrl.as_mut(), &|| handle.recorded_writes());
+        }
     }
 }

@@ -34,6 +34,12 @@ pub(crate) trait Protocol: Send {
         Ok(())
     }
 
+    /// Forget the mode that the protocol set before. The next frame sends it again.
+    /// See [`RgbController::reacquire`].
+    fn reacquire(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Send the packet that keeps the software lighting active.
     fn keepalive(&mut self) -> Result<()> {
         Ok(())
@@ -218,6 +224,11 @@ impl RgbController for PeripheralController {
         self.with_protocol(|p| p.set_effect(&mode, effect_color, brightness))?;
         self.active_mode = mode_idx;
         Ok(())
+    }
+
+    fn reacquire(&mut self) -> Result<()> {
+        // This is not a lighting write, so it does not start the keepalive.
+        lock(&self.shared).protocol.reacquire()
     }
 
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
@@ -433,7 +444,39 @@ pub(crate) fn drain_input(handle: &mut dyn HidDeviceHandle) {
 
 #[cfg(test)]
 pub(crate) mod test_util {
+    use crate::color::Rgb;
+    use crate::controller::RgbController;
     use crate::transport::HidDeviceInfo;
+
+    /// A driver sends its mode only with the first frame. After `reacquire` it must
+    /// send all packets of the first frame again. `reports` gives all reports.
+    pub(crate) fn assert_reacquire_sends_the_mode_again(
+        ctrl: &mut dyn RgbController,
+        reports: &dyn Fn() -> Vec<Vec<u8>>,
+    ) {
+        let colors = vec![Rgb::new(1, 2, 3); ctrl.total_leds()];
+        let mut frame = |reacquire: bool| {
+            let before = reports();
+            if reacquire {
+                ctrl.reacquire().unwrap();
+            }
+            ctrl.set_all_leds(&colors).unwrap();
+            let mut new = reports();
+            for old in before {
+                let position = new.iter().position(|r| *r == old).unwrap();
+                new.remove(position);
+            }
+            new
+        };
+        let first = frame(false);
+        let second = frame(false);
+        assert!(
+            second.len() < first.len(),
+            "the mode is not sent one time only"
+        );
+        assert_eq!(frame(true), first);
+        assert_eq!(frame(false), second);
+    }
 
     pub(crate) fn hid_info(
         path: &str,

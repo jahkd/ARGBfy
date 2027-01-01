@@ -771,6 +771,12 @@ impl HidppProtocol {
 }
 
 impl Protocol for HidppProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.claimed = false;
+        self.keys_active = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         self.claim()?;
         if self.lighting.keys.is_some() {
@@ -857,7 +863,9 @@ impl Protocol for X56 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivers::peripheral::test_util::{hid_info, padded};
+    use crate::drivers::peripheral::test_util::{
+        assert_reacquire_sends_the_mode_again, hid_info, padded,
+    };
     use crate::transport::{MockHidHandle, MockHidTransport};
 
     const SW: u8 = SOFTWARE_ID;
@@ -1253,5 +1261,20 @@ mod tests {
     fn device_behind_a_receiver_replies_with_its_paired_index() {
         let (ctrl, _) = open(0x407F, (2, 0xFF00, 2), |h| g502_replies_from(h, 1));
         assert_eq!(ctrl.unwrap().zones().len(), 2);
+    }
+
+    #[test]
+    fn reacquire_takes_the_control_from_the_firmware_again() {
+        let (ctrl, handle) = open(0xC08B, (1, 0xFF00, 2), g502_replies);
+        for claim in [true, false, true, false] {
+            if claim {
+                reply(&handle, 0xFF, 2, 0x80, &[]);
+            }
+            for _ in 0..2 {
+                reply(&handle, 0xFF, 2, 0x30, &[]);
+            }
+        }
+        let reports = || handle.recorded_writes();
+        assert_reacquire_sends_the_mode_again(ctrl.unwrap().as_mut(), &reports);
     }
 }

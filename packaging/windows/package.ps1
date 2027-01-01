@@ -36,7 +36,10 @@ Copy-Item README.md, LICENSE, assets\fonts\LICENSE-DejaVu.txt $stageDir
 Compress-Archive -Path "$stageDir\*" -DestinationPath "$outDir\argbfy-windows-$Arch.zip" -Force
 Remove-Item -Recurse -Force $stageDir
 
+# Inno Setup can be installed for all users or for one user.
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+$userIscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+if (-not (Test-Path $iscc) -and (Test-Path $userIscc)) { $iscc = $userIscc }
 if (-not (Test-Path $iscc)) {
     choco install innosetup --version 6.7.1 -y --no-progress
     if ($LASTEXITCODE -ne 0) { throw "The Inno Setup installation failed." }

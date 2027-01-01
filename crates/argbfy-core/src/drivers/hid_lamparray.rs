@@ -84,7 +84,7 @@ impl HidLampArrayController {
             _ => DeviceType::LedStrip,
         };
 
-        let _ = handle.send_feature_report(&[REPORT_LAMPARRAY_CONTROL, 0x00]);
+        let _ = Self::stop_autonomous_mode(handle.as_mut());
 
         let zones = vec![Zone {
             name: "LampArray".to_string(),
@@ -123,6 +123,11 @@ impl HidLampArrayController {
             modes: vec![Mode::direct(0), Mode::hardware_effect("Off", 1, false)],
             active_mode: 0,
         })
+    }
+
+    /// The device then shows the colors of the host and not its own effect.
+    fn stop_autonomous_mode(handle: &mut dyn HidDeviceHandle) -> Result<()> {
+        handle.send_feature_report(&[REPORT_LAMPARRAY_CONTROL, 0x00])
     }
 
     fn send_lamps(&mut self, colors: &[Rgb]) -> Result<()> {
@@ -217,6 +222,10 @@ impl RgbController for HidLampArrayController {
         self.send_lamps(&vec![fill; count])
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        Self::stop_autonomous_mode(self.handle.as_mut())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx != 0 {
             return Err(ControllerError::InvalidZone(zone_idx, 1));
@@ -263,5 +272,48 @@ mod tests {
         assert_eq!(features[2][1], 4);
         assert_eq!(features[2][2], LAMP_UPDATE_FLAG_COMPLETE);
         assert_eq!(&features[1][19..23], &[0x10, 0x20, 0x30, 0xFF]);
+
+        ctrl.reacquire().unwrap();
+        assert_eq!(
+            handle.recorded_feature_writes()[3..],
+            [[REPORT_LAMPARRAY_CONTROL, 0x00]]
+        );
+    }
+
+    #[test]
+    fn mode_keeper_sends_the_mode_one_time_each_second() {
+        use crate::controller::ModeKeeper;
+        use std::time::{Duration, Instant};
+
+        let handle = MockHidHandle::new();
+        let dev = crate::drivers::hid_common::test_device(1, 2, 0, 0x59, 1);
+        let mut ctrl = HidLampArrayController::open(&dev, Box::new(handle.clone())).unwrap();
+        let before = handle.recorded_feature_writes().len();
+        let (mut keeper, start) = (ModeKeeper::default(), Instant::now());
+        // A command each 400 ms. The mode goes out at 0, 1200, and 2400 ms.
+        for step in 0..8 {
+            let now = start + Duration::from_millis(400 * step);
+            keeper.before_command(0, &mut ctrl, now);
+        }
+        assert_eq!(handle.recorded_feature_writes().len() - before, 3);
+        keeper.before_command(1, &mut ctrl, start);
+        assert_eq!(handle.recorded_feature_writes().len() - before, 4);
+    }
+
+    #[test]
+    fn mode_keeper_sends_the_mode_only_at_the_start_of_a_stream() {
+        use crate::controller::ModeKeeper;
+        use std::time::{Duration, Instant};
+
+        let handle = MockHidHandle::new();
+        let dev = crate::drivers::hid_common::test_device(1, 2, 0, 0x59, 1);
+        let mut ctrl = HidLampArrayController::open(&dev, Box::new(handle.clone())).unwrap();
+        let before = handle.recorded_feature_writes().len();
+        let (mut keeper, start) = (ModeKeeper::default(), Instant::now());
+        // Frames for 3 seconds, a pause of 1 second, and more frames.
+        for ms in (0..3000).step_by(20).chain((4000..5000).step_by(20)) {
+            keeper.before_frame(0, &mut ctrl, start + Duration::from_millis(ms));
+        }
+        assert_eq!(handle.recorded_feature_writes().len() - before, 2);
     }
 }

@@ -526,6 +526,11 @@ impl RgbController for KingstonFuryController {
         let count = self.zones[0].leds_count;
         self.set_zone_leds(0, &vec![fill; count])
     }
+    fn reacquire(&mut self) -> Result<()> {
+        self.ready = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx != 0 {
             return Err(ControllerError::InvalidZone(zone_idx, 1));
@@ -723,5 +728,23 @@ mod tests {
         let mut want = vec![wb(0x60, 0x08, 0x53)];
         want.extend(color);
         assert_eq!(bus.recorded_writes(), want);
+    }
+
+    #[test]
+    fn kingston_fury_reacquire_sends_the_direct_mode_again() {
+        let bus = chipset_bus();
+        bus.set_present(0x60);
+        let mut ctrl = KingstonFuryController::new(Box::new(bus.clone()), 0x60, true);
+        let mut frame = |reacquire: bool| {
+            bus.clear_ops();
+            if reacquire {
+                ctrl.reacquire().unwrap();
+            }
+            ctrl.set_zone_leds(0, &[Rgb::new(5, 6, 7)]).unwrap();
+            bus.recorded_writes()
+        };
+        let first = frame(false);
+        assert_ne!(frame(false), first);
+        assert_eq!(frame(true), first);
     }
 }

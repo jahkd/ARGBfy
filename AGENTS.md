@@ -61,6 +61,8 @@ Read this file before you change the code. The rules apply to people and to AI a
 5. When you save one zone size, keep the current sizes of the other zones. Do not write 0 for zones that the user did not change.
 6. Save `config.toml` with a temporary file and a rename. On Unix, set mode `0600`, because the file can contain API keys and passwords.
 7. If `config.toml` does not parse, copy it to `config.toml.bak` before you use defaults.
+8. Another program or the firmware can change the mode of a controller. A driver that sends its mode one time only must implement `RgbController::reacquire`.
+9. On Windows, change the Dynamic Lighting switch only for controllers that ARGBfy uses. Save the previous value first. Do not stop or change the services of other vendors.
 
 ## 6. Daemon IPC
 

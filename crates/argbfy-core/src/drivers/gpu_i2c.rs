@@ -575,6 +575,11 @@ impl RgbController for GpuI2cController {
         }
         Ok(())
     }
+    fn reacquire(&mut self) -> Result<()> {
+        self.ready = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx >= self.zones.len() {
             return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
@@ -913,5 +918,20 @@ mod tests {
             (0x6F, 0x64),
         ];
         assert_eq!(writes, wb(0x49, &want));
+    }
+
+    #[test]
+    fn reacquire_sends_the_mode_again() {
+        let card = &gpu_ids::ASUS_AURA[0];
+        let mut bus = bus_for(card);
+        bus.set_byte(0x29, 0x20, 0x15);
+        bus.set_byte(0x29, 0x21, 0x89);
+        let (mut ctrl, first) = first_frame(&mut bus, GpuProtocol::AsusAura);
+        ctrl.set_all_leds(&[RED]).unwrap();
+        assert!(bus.recorded_writes().len() < first.len());
+        bus.clear_ops();
+        ctrl.reacquire().unwrap();
+        ctrl.set_all_leds(&[RED]).unwrap();
+        assert_eq!(bus.recorded_writes(), first);
     }
 }

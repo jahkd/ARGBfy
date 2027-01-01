@@ -261,6 +261,76 @@ pub fn claim_window(initial: WindowCommand) -> Option<Receiver<WindowCommand>> {
 #[cfg(not(unix))]
 pub fn cleanup_window_socket() {}
 
+#[cfg(windows)]
+mod windows_impl {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    /// Keeps the tray lock of this login session until the process ends.
+    pub struct TrayLock(HANDLE);
+
+    impl Drop for TrayLock {
+        fn drop(&mut self) {
+            // SAFETY: this structure owns the handle.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Returns None when a tray icon runs in this login session.
+    pub fn claim_tray() -> Option<TrayLock> {
+        claim(r"Local\ARGBfyTray")
+    }
+
+    pub(super) fn claim(name: &str) -> Option<TrayLock> {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: `name` ends with a zero and stays valid during the call.
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            if handle.is_null() {
+                return None;
+            }
+            let lock = TrayLock(handle);
+            (!exists).then_some(lock)
+        }
+    }
+
+    /// Start this program again with the given arguments.
+    fn start_gui(args: &[&str]) {
+        let started = crate::system::gui_exe_path().and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        });
+        if let Err(e) = started {
+            eprintln!("argbfy-gui: cannot start {}: {e}", args.join(" "));
+        }
+    }
+
+    pub fn ensure_tray_running() {
+        // Release the lock before the start, so the new process can get it.
+        let absent = claim_tray().is_some();
+        if absent {
+            start_gui(&["--minimized"]);
+        }
+    }
+
+    /// The new process moves an open window to the front and then stops.
+    pub fn open_or_focus_window() {
+        start_gui(&["--window"]);
+    }
+
+    pub fn open_check_updates() {
+        start_gui(&["--window", "--check-updates"]);
+    }
+}
+
+#[cfg(windows)]
+pub use windows_impl::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +369,17 @@ mod tests {
         );
         assert!(tcp_lock::claim(addr, "bob", WindowCommand::Raise).is_some());
         assert!(first.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_lock_permits_one_icon() {
+        let name = format!(r"Local\ARGBfyTest{}", std::process::id());
+        let first = windows_impl::claim(&name);
+        assert!(first.is_some());
+        assert!(windows_impl::claim(&name).is_none());
+        drop(first);
+        assert!(windows_impl::claim(&name).is_some());
     }
 
     #[test]

@@ -3,14 +3,18 @@
 mod animator;
 mod daemon;
 mod lighting;
+mod takeover;
 #[cfg(test)]
 mod testing;
 mod unit;
+#[cfg(windows)]
+mod windows_lighting;
 
 use argbfy_core::color::{LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
 use argbfy_core::controller::DeviceSnapshot;
 use argbfy_core::drivers::DriverRegistry;
+use argbfy_core::dynamic_lighting::DynamicLighting;
 use argbfy_core::ipc::{daemon_present_at, try_request, DaemonRequest, DaemonResponse};
 use argbfy_core::profile::{
     find_profile, group_profiles, init_profiles, list_profiles, save_profile_to,
@@ -25,6 +29,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use takeover::Takeover;
 
 #[derive(Parser)]
 #[command(
@@ -162,6 +167,12 @@ enum Command {
     },
     /// Print a systemd user service unit for 'argbfy daemon'.
     Systemd,
+    /// Select who controls the LEDs: ARGBfy or Windows Dynamic Lighting.
+    #[cfg(windows)]
+    DynamicLighting {
+        #[command(subcommand)]
+        action: windows_lighting::Action,
+    },
     /// Show ARGBfy version, git commit hash, and build date.
     Version,
     /// Check GitHub Releases. Upgrade the ARGBfy binaries after you confirm.
@@ -292,6 +303,8 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("Repository:  https://github.com/jahkd/ARGBfy");
             Ok(())
         }
+        #[cfg(windows)]
+        Command::DynamicLighting { action } => windows_lighting::run(&client, &action),
         Command::Upgrade { check, yes } => run_upgrade(check, yes),
         Command::Udev { smbus, connected } => {
             let registry = DriverRegistry::new();
@@ -501,7 +514,21 @@ impl Client {
         }
         let mut ctrls = detect_direct(config)?;
         let applied = apply_lighting(&mut ctrls, lighting, luminosity, curve, device, zone)?;
-        for w in applied.warnings {
+        let mut warnings = applied.warnings;
+        if let Some(system) = DynamicLighting::system() {
+            let mut takeover = Takeover::new(system);
+            let ids = daemon::usb_ids(&ctrls, &applied.succeeded);
+            warnings.extend(takeover.claim(&ids, config.take_dynamic_lighting, Instant::now()));
+            if takeover.next_due().is_some() {
+                // Windows needs some time to release the device.
+                std::thread::sleep(Duration::from_secs(2));
+                for &i in &applied.succeeded {
+                    ctrls[i].reacquire().map_err(|e| e.to_string())?;
+                }
+                apply_lighting(&mut ctrls, lighting, luminosity, curve, device, zone)?;
+            }
+        }
+        for w in warnings {
             eprintln!("warning: {w}");
         }
         println!("{}", applied.message);

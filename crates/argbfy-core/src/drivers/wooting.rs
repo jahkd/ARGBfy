@@ -189,12 +189,7 @@ impl HidDriverPlugin for WootingDriver {
             )));
         };
         let mut handle = transport.open_path(&dev.path)?;
-        let init = handle.send_feature_report(&[0x00, 0xD0, 0xDA, 0x21, 0, 0, 0, 0]);
-        // V3 firmware can reject this report. It accepts the colors without it.
-        if generation != Generation::V3 {
-            init?;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        start_software_lighting(handle.as_mut(), generation)?;
         let info = device_info(
             "wooting",
             "Wooting",
@@ -214,6 +209,16 @@ impl HidDriverPlugin for WootingDriver {
             }),
         )))
     }
+}
+
+fn start_software_lighting(handle: &mut dyn HidDeviceHandle, generation: Generation) -> Result<()> {
+    let init = handle.send_feature_report(&[0x00, 0xD0, 0xDA, 0x21, 0, 0, 0, 0]);
+    // V3 firmware can reject this report. It accepts the colors without it.
+    if generation != Generation::V3 {
+        init?;
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    Ok(())
 }
 
 struct WootingProtocol {
@@ -293,6 +298,10 @@ impl WootingProtocol {
 }
 
 impl Protocol for WootingProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        start_software_lighting(self.handle.as_mut(), self.generation)
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         let mut grid = [Rgb::BLACK; GRID_CELLS];
         for (&cell, &c) in self.keys.iter().zip(colors) {
@@ -422,5 +431,16 @@ mod tests {
             assert!(keys.iter().all(|&k| V1_CHANNELS[usize::from(k)] != NA));
         }
         assert!(KEYS_TKL.iter().all(|&k| V1_CHANNELS[usize::from(k)] < 96));
+    }
+
+    #[test]
+    fn reacquire_starts_the_software_lighting_again() {
+        let model = MODELS.iter().find(|m| m.vid == 0x31E3).unwrap();
+        let (mut ctrl, handle) = open(model.vid, model.pid, 0x1337);
+        ctrl.reacquire().unwrap();
+        assert_eq!(
+            handle.recorded_feature_writes(),
+            [[0x00, 0xD0, 0xDA, 0x21, 0, 0, 0, 0]; 2]
+        );
     }
 }

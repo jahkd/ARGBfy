@@ -342,6 +342,10 @@ impl RgbController for CorsairIcueLinkController {
         color.map_or(Ok(()), |c| fill(self, c))
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        lock(&self.link).command(CMD_SOFTWARE_MODE).map(|_| ())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         check_zone(&self.zones, zone_idx)?;
         if colors.is_empty() {
@@ -534,5 +538,17 @@ mod tests {
         let fan: &[u8] = &[0, 0, 0x01, 0x00, 0, 0, 0, 1, b'f'];
         assert_eq!(types(&[ring, fan, pump]), [0x01, 0x07, 0x06]);
         assert_eq!(types(&[pump, fan, ring]), [0x07, 0x06, 0x01]);
+    }
+
+    #[test]
+    fn reacquire_starts_the_software_mode_again() {
+        let (ctrl, handle) = open(devices());
+        let mut ctrl = ctrl.unwrap();
+        let before = handle.recorded_writes().len();
+        ctrl.reacquire().unwrap();
+        assert_eq!(
+            handle.recorded_writes()[before..],
+            [pkt(&[0x01, 0x03, 0x00, 0x02])]
+        );
     }
 }

@@ -7,7 +7,9 @@
 use argbfy_core::animation::is_renderable;
 use argbfy_core::color::{scale_colors, LuminosityCurve, Rgb};
 use argbfy_core::config::AppConfig;
-use argbfy_core::controller::{ControllerError, DeviceInfo, DeviceSnapshot, RgbController};
+use argbfy_core::controller::{
+    ControllerError, DeviceInfo, DeviceSnapshot, ModeKeeper, RgbController,
+};
 use argbfy_core::drivers::DriverRegistry;
 use argbfy_core::hotplug::{ResourceWatcher, WatchTransports};
 use argbfy_core::ipc::{daemon_present, send_request, DaemonRequest, DaemonResponse};
@@ -255,6 +257,7 @@ pub struct Backend {
     direct_inaccessible: Vec<String>,
     direct_active: Option<String>,
     direct_luminosity: u8,
+    direct_mode_keeper: ModeKeeper,
     direct_last: Option<DirectLast>,
     last_status: Option<Status>,
 }
@@ -281,6 +284,7 @@ impl Backend {
             direct_inaccessible: Vec::new(),
             direct_active: None,
             direct_luminosity: luminosity,
+            direct_mode_keeper: ModeKeeper::default(),
             direct_last: None,
             last_status: None,
         }
@@ -449,6 +453,18 @@ impl Backend {
     /// Run `f` on each controller of the target. One controller that fails does
     /// not stop the others. Returns the warnings.
     fn each_direct(&mut self, target: Target, f: &mut ApplyFn<'_>) -> Result<Vec<String>, String> {
+        let mut mode_keeper = std::mem::take(&mut self.direct_mode_keeper);
+        let result = self.each_direct_with(target, f, &mut mode_keeper);
+        self.direct_mode_keeper = mode_keeper;
+        result
+    }
+
+    fn each_direct_with(
+        &mut self,
+        target: Target,
+        f: &mut ApplyFn<'_>,
+        mode_keeper: &mut ModeKeeper,
+    ) -> Result<Vec<String>, String> {
         let ctrls = self.direct_controllers();
         let len = ctrls.len();
         if len == 0 {
@@ -470,6 +486,7 @@ impl Backend {
             if target.device().is_some_and(|d| d != i) {
                 continue;
             }
+            mode_keeper.before_command(i, c.as_mut(), Instant::now());
             match f(c.as_mut()) {
                 Ok(w) => {
                     done += 1;
@@ -916,6 +933,7 @@ pub mod testing {
         pub broken: Mutex<Vec<String>>,
         pub detections: AtomicUsize,
         pub changed: Mutex<bool>,
+        pub reacquired: AtomicUsize,
     }
 
     impl Bench {
@@ -971,6 +989,10 @@ pub mod testing {
             _color: Option<Rgb>,
             _brightness: Option<u8>,
         ) -> argbfy_core::controller::Result<()> {
+            Ok(())
+        }
+        fn reacquire(&mut self) -> argbfy_core::controller::Result<()> {
+            self.bench.reacquired.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn set_zone_leds(
@@ -1042,6 +1064,7 @@ pub mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use std::sync::atomic::Ordering;
 
     const RED: Rgb = Rgb::new(255, 0, 0);
     const LINEAR: LuminosityCurve = LuminosityCurve::Linear;
@@ -1095,6 +1118,20 @@ mod tests {
         );
         assert!(bench.take_writes().is_empty());
         assert_eq!(b.status().luminosity, 80);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_direct_command_sends_the_mode_again() {
+        let dir = temp_dir("mode-again");
+        let bench = Bench::new(&[("A", "/dev/hidraw1")]);
+        let mut b = backend(&dir, &bench);
+        b.set_color(RED, 100, LINEAR, Target::All).unwrap();
+        b.set_color(RED, 90, LINEAR, Target::All).unwrap();
+        assert_eq!(bench.reacquired.load(Ordering::SeqCst), 1, "one series");
+        b.direct_mode_keeper.clear();
+        b.set_luminosity(50, LINEAR).unwrap();
+        assert_eq!(bench.reacquired.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

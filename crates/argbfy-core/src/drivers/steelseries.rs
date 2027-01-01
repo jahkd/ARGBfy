@@ -810,6 +810,12 @@ fn nova_3(led: usize, speed: (u8, u8), color_count: u8) -> [u8; 0x45] {
 }
 
 impl Protocol for SteelSeriesProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.initialized = false;
+        self.direct = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         self.initialize()?;
         if self.direct {
@@ -832,7 +838,9 @@ impl Protocol for SteelSeriesProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivers::peripheral::test_util::{hid_info, padded};
+    use crate::drivers::peripheral::test_util::{
+        assert_reacquire_sends_the_mode_again, hid_info, padded,
+    };
     use crate::transport::{MockHidHandle, MockHidTransport};
 
     const C: Rgb = Rgb::new(1, 2, 3);
@@ -1227,5 +1235,14 @@ mod tests {
         let mut color = vec![0, 7, 0];
         color.extend([1, 2, 3, 8].repeat(5));
         assert_eq!(frame(0x1202, &[C]), [padded(&color, 33)]);
+    }
+
+    #[test]
+    fn reacquire_sends_the_start_packets_again() {
+        for family in [Family::Rival100, Family::Aerox3, Family::ApexGen3] {
+            let pid = MODELS.iter().find(|m| m.family == family).unwrap().pid;
+            let (mut ctrl, reports) = open(pid);
+            assert_reacquire_sends_the_mode_again(ctrl.as_mut(), &reports);
+        }
     }
 }

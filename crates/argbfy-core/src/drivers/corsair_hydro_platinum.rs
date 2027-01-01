@@ -379,6 +379,11 @@ impl RgbController for CorsairHydroPlatinumController {
         Ok(())
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        self.lighting_enabled = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx >= self.zones.len() {
             return Err(ControllerError::InvalidZone(zone_idx, self.zones.len()));
@@ -501,5 +506,23 @@ mod tests {
         assert_eq!(ctrl.leds.len(), 20);
         assert!(ctrl.resize_zone(1, 33).is_err());
         assert!(ctrl.resize_zone(0, 8).is_err());
+    }
+
+    #[test]
+    fn reacquire_enables_the_lighting_again() {
+        let handle = MockHidHandle::new();
+        let mut ctrl = CorsairHydroPlatinumController::new(&dev(0x0C20), Box::new(handle.clone()));
+        ctrl.packet_delay_ms = 0;
+        ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3); 16]).unwrap();
+        ctrl.reacquire().unwrap();
+        ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3); 16]).unwrap();
+        // The sequence number and the checksum change, but not the command and the data.
+        let packets: Vec<_> = handle
+            .recorded_writes()
+            .iter()
+            .map(|w| (w[2] & 0x07, w[3..PACKET_LEN - 1].to_vec()))
+            .collect();
+        assert_eq!(packets.len(), 8);
+        assert_eq!(packets[..4], packets[4..]);
     }
 }

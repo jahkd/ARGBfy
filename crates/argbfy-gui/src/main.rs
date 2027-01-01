@@ -1,10 +1,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-//! ARGBfy desktop utility and Linux GNOME top-bar status icon.
+//! ARGBfy desktop utility and tray icon.
 //!
-//! - argbfy-gui --minimized : tray loop on Linux (no window / GPU). On Windows
-//!   it starts the daemon in the background and exits.
+//! - argbfy-gui --minimized : tray loop (no window / GPU). On Windows it also
+//!   starts the daemon in the background.
 //! - argbfy-gui [--window]  : open or focus the desktop window (single instance)
-//!   and make sure the tray icon is running on Linux.
+//!   and make sure the tray icon is running.
 
 mod backend;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -14,16 +14,19 @@ mod instance;
 mod system;
 #[cfg(target_os = "linux")]
 mod tray;
+mod tray_state;
 mod ui;
 #[cfg(target_os = "windows")]
 mod win_daemon;
+#[cfg(target_os = "windows")]
+mod win_tray;
 mod worker;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "ARGBfy desktop utility\n\nUsage: argbfy-gui [--minimized | --window]\n\n  --minimized   run only the top-bar status icon (Linux)\n  --window      open the desktop window (default)"
+            "ARGBfy desktop utility\n\nUsage: argbfy-gui [--minimized | --window]\n\n  --minimized   show only the tray icon\n  --window      open the desktop window (default)"
         );
         return;
     }
@@ -47,16 +50,18 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        // Windows has no tray: --minimized (the login entry) only starts the
-        // daemon, which applies the startup profile.
-        let started = win_daemon::ensure_daemon_running();
+        // The login entry uses --minimized. The daemon applies the startup profile.
+        if let Err(e) = win_daemon::ensure_daemon_running() {
+            eprintln!("argbfy-gui: {e}");
+        }
         if args.iter().any(|a| a == "--minimized" || a == "--tray") {
-            if let Err(e) = started {
+            if let Err(e) = win_tray::run_tray() {
                 eprintln!("argbfy-gui: {e}");
                 std::process::exit(1);
             }
             return;
         }
+        instance::ensure_tray_running();
     }
 
     let check_updates = args.iter().any(|a| a == "--check-updates");

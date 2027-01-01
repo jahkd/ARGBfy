@@ -782,6 +782,11 @@ impl OpenRgbProtocol {
 }
 
 impl Protocol for OpenRgbProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.direct_active = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         if !self.direct_active {
             self.set_mode(self.direct, [0, 255, 255])?;
@@ -910,6 +915,11 @@ impl KeychronProtocol {
 }
 
 impl Protocol for KeychronProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.per_key_active = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         if !self.per_key_active {
             self.set_value(VIA_EFFECT, &[KC_EFFECT_PER_KEY as u8])?;
@@ -942,7 +952,9 @@ impl Protocol for KeychronProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivers::peripheral::test_util::{hid_info, padded};
+    use crate::drivers::peripheral::test_util::{
+        assert_reacquire_sends_the_mode_again, hid_info, padded,
+    };
     use crate::transport::{MockHidHandle, MockHidTransport};
 
     const C: Rgb = Rgb::new(0x11, 0x22, 0x33);
@@ -1168,5 +1180,34 @@ mod tests {
             let dev = hid_info("a", (0x3434, 0x0106), 1, page, usage);
             assert!(!QmkOpenRgbDriver.matches(&dev));
         }
+    }
+
+    #[test]
+    fn reacquire_sends_the_direct_mode_again() {
+        let (ctrl, handle) = open(
+            (0x1209, 1),
+            &[&[1, 0x0B], &[3, 1, 1], &[6, 2, 6, 13, 1], &[7], &[7]],
+            64,
+        );
+        let reports = || handle.recorded_writes();
+        assert_reacquire_sends_the_mode_again(ctrl.unwrap().as_mut(), &reports);
+
+        let replies: &[&[u8]] = &[
+            &[1, 0, 0x0C],
+            &[0xA2, 0, 0x80, 0],
+            &[0xA8, 1, 0, 1],
+            &[0xA8, 5, 0, 1],
+            &[7],
+            &[0xA8, 8],
+            &[0xA8, 0x0A],
+            &[0xA8, 0x0A],
+            &[7],
+            &[0xA8, 8],
+            &[0xA8, 0x0A],
+            &[0xA8, 0x0A],
+        ];
+        let (ctrl, handle) = open((0x3434, 0x0106), replies, 32);
+        let reports = || handle.recorded_writes();
+        assert_reacquire_sends_the_mode_again(ctrl.unwrap().as_mut(), &reports);
     }
 }

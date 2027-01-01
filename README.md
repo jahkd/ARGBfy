@@ -1,6 +1,6 @@
 # ARGBfy
 
-ARGBfy controls RGB and ARGB lighting on Linux and Windows. It has a CLI, a background daemon, a desktop GUI, and a tray icon on Linux. It has 52 drivers, 1,123 USB device IDs, and 81 built-in profiles.
+ARGBfy controls RGB and ARGB lighting on Linux and Windows. It has a CLI, a background daemon, a desktop GUI, and a tray icon. It has 52 drivers, 1,123 USB device IDs, and 81 built-in profiles.
 
 ## What ARGBfy Does Differently
 
@@ -22,7 +22,7 @@ ARGBfy is a Rust workspace with three crates:
 |---|---|---|
 | `crates/argbfy-core` | (library) | Drivers, transports, color math, profiles, configuration, daemon IPC, hotplug watcher, and updater. |
 | `crates/argbfy-cli` | `argbfy` | CLI and daemon. The daemon keeps the controllers open for the CLI, GUI, and tray. |
-| `crates/argbfy-gui` | `argbfy-gui` | Desktop window with Lighting, Profiles, Devices and Zones, Settings, and About tabs. On Linux it also runs the tray icon. |
+| `crates/argbfy-gui` | `argbfy-gui` | Desktop window with Lighting, Profiles, Devices and Zones, Settings, and About tabs. It also runs the tray icon. |
 
 ## Supported Controllers
 
@@ -93,10 +93,24 @@ chmod +x argbfy-1.4.0-linux-x86_64.AppImage
 | Archive | `argbfy-windows-x86_64.zip` | `argbfy-windows-aarch64.zip` | `argbfy-windows-i686.zip` |
 
 - Setup installs ARGBfy for the current user in `%LOCALAPPDATA%\ARGBfy`. You do not need administrator rights.
-- Select **Start the ARGBfy daemon at login** in Setup to apply your startup profile each time you log in.
+- Select **Start the ARGBfy daemon and the tray icon at login** in Setup to apply your startup profile each time you log in.
 - `argbfy.exe` is a console program. `argbfy-gui.exe` opens no console window.
 - The programs need no Visual C++ runtime.
 - Check each download against its `.sha256` file or `SHA256SUMS`.
+
+#### Windows Dynamic Lighting and Armoury Crate
+
+Windows 11 Dynamic Lighting can control the same LEDs as ARGBfy. An example is an ASUS mainboard with the USB ID `0b05:19af`. Armoury Crate can also use Dynamic Lighting to control the mainboard.
+
+When ARGBfy sends lighting to such a controller, it sets Dynamic Lighting to off for this controller only. Your other devices do not change. ARGBfy keeps the previous setting, and the uninstaller restores it.
+
+| Command | Function |
+|---|---|
+| `argbfy dynamic-lighting status` | Show the devices and their state. |
+| `argbfy dynamic-lighting release` | Give the controllers back to Dynamic Lighting. ARGBfy does not take them again. |
+| `argbfy dynamic-lighting take` | Let ARGBfy take its controllers again. This is the default. |
+
+The tray menu has the same switch: **Override Windows Dynamic Lighting**.
 
 ### Build from Source
 
@@ -206,8 +220,9 @@ Profiles that you save go in the Custom category.
 
 - `argbfy-gui` opens the window. Only one window runs at a time.
 - The Devices & Zones tab lists the devices that ARGBfy cannot open. It shows the commands that give access.
-- On Linux, `argbfy-gui` also starts the tray icon.
-- `argbfy-gui --minimized` on Linux starts only the tray icon. On Windows it starts the daemon in the background and opens no window.
+- `argbfy-gui` also starts the tray icon.
+- `argbfy-gui --minimized` starts only the tray icon. On Windows it also starts the daemon in the background.
+- Windows 11 puts new tray icons in the overflow menu. To always see the icon, drag it from this menu to the taskbar.
 - The About tab shows the version and the supported controllers. **Check for Updates** asks before it installs.
 
 ## Update ARGBfy
@@ -226,6 +241,7 @@ The updater does not change a package-managed installation (`/usr/bin`) or an Ap
 | `argbfy list` shows no controllers | Install the udev rules (see "Set Up on Linux"). Then disconnect and connect the device, or run `sudo udevadm trigger`. |
 | The daemon log shows "cannot open yet" | The daemon waits for access and tries again every 2 seconds. If the message continues, install the udev rules. |
 | Lighting is wrong after a reboot | Run `systemctl --user status argbfy.service`. If the status shows `disabled`, run `systemctl --user enable --now argbfy.service`. |
+| On Windows, the LEDs show a different effect | Run `argbfy dynamic-lighting status`. If the state of your controller is `on`, run `argbfy dynamic-lighting take`. If a different RGB program runs, close it. |
 | A hardware effect does not dim | The daemon dims effects in software. With `--direct`, no daemon runs, so it cannot dim them. |
 | `argbfy list` shows no RGB memory or graphics card | Do the steps in "Use RGB Memory and Graphics Cards". The packages gave I2C access before version 1.3.0. |
 | The daemon does not respond | Run `journalctl --user -u argbfy.service`. Use `--direct` to bypass the daemon. |

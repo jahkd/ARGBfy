@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "ARGBfy desktop utility and GNOME top-bar status icon"
+description = "ARGBfy desktop utility and tray icon"
 
 [[bin]]
 name = "argbfy-gui"
@@ -27,3 +27,15 @@ ksni = { version = "0.3", default-features = false, features = ["async-io", "blo
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 eframe = { version = "0.32", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

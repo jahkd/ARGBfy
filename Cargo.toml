@@ -27,6 +27,8 @@ tar = "0.4"
 thiserror = "2.0"
 toml = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+windows-registry = "0.101"
+windows-sys = "0.101"
 winresource = { version = "0.1.34", default-features = false }
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 

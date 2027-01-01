@@ -183,7 +183,7 @@ impl AsusAuraController {
         let firmware = Self::query_firmware(handle.as_mut());
         let config = Self::query_config_table(handle.as_mut());
 
-        let is_addressable_only = matches!(dev.product_id, 0x1867 | 0x1872 | 0x18A3 | 0x18A5);
+        let is_addressable_only = is_addressable_only(dev.product_id);
         let argb_count = if let Some(ref tbl) = config {
             let n = tbl.get(0x02).copied().unwrap_or(0) as usize;
             if n == 0 || n > 8 {
@@ -618,6 +618,14 @@ impl RgbController for AsusAuraController {
         Ok(())
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        if !is_addressable_only(self.info.product_id) {
+            Self::send_gen1(self.handle.as_mut());
+        }
+        self.channels_in_direct = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         let ch = *self
             .channels
@@ -627,6 +635,10 @@ impl RgbController for AsusAuraController {
         self.ensure_direct_mode()?;
         self.send_direct_packets(ch.direct_channel, colors)
     }
+}
+
+fn is_addressable_only(product_id: u16) -> bool {
+    matches!(product_id, 0x1867 | 0x1872 | 0x18A3 | 0x18A5)
 }
 
 fn detect_dmi_board_name() -> Option<String> {
@@ -677,6 +689,38 @@ mod tests {
             usage: 0x00A1,
         };
         (dev, handle)
+    }
+
+    #[test]
+    fn reacquire_sends_direct_mode_again_before_the_next_colors() {
+        let (dev, handle) = mock_b650m_device();
+        let mut ctrl = AsusAuraController::new(&dev, Box::new(handle.clone())).unwrap();
+        let red = [Rgb::new(255, 0, 0)];
+        let commands = |skip: usize| -> Vec<(u8, u8, u8)> {
+            let writes = handle.recorded_writes();
+            writes[skip..].iter().map(|p| (p[1], p[2], p[5])).collect()
+        };
+        let init = handle.recorded_writes().len();
+        ctrl.set_zone_leds(0, &red).unwrap();
+        assert_eq!(commands(init), [(CMD_DIRECT, 0x84, 255)]);
+
+        // Another program changed the mode, so the board ignores Direct packets.
+        let before = handle.recorded_writes().len();
+        ctrl.reacquire().unwrap();
+        ctrl.set_zone_leds(0, &red).unwrap();
+        ctrl.set_zone_leds(0, &red).unwrap();
+        assert_eq!(
+            commands(before),
+            [
+                (0x52, 0x53, 0),
+                (CMD_SET_EFFECT, 3, 0xFF),
+                (CMD_SET_EFFECT, 0, 0xFF),
+                (CMD_SET_EFFECT, 1, 0xFF),
+                (CMD_SET_EFFECT, 2, 0xFF),
+                (CMD_DIRECT, 0x84, 255),
+                (CMD_DIRECT, 0x84, 255),
+            ]
+        );
     }
 
     #[test]

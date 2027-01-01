@@ -343,9 +343,7 @@ impl GigabyteFusionController {
     /// command. Detection alone does not change the lighting.
     fn prepare(&mut self) -> Result<()> {
         if !self.prepared {
-            if self.has_lamp_array {
-                self.send(&[CMD_LAMP_ARRAY, 0x00])?;
-            }
+            self.take_control()?;
             for register in 0x20..=0x27 {
                 self.send(&[register])?;
             }
@@ -361,6 +359,14 @@ impl GigabyteFusionController {
             self.prepared = true;
         }
         self.send_led_counts()
+    }
+
+    /// Stop the lighting that Windows or the firmware controls.
+    fn take_control(&mut self) -> Result<()> {
+        if self.has_lamp_array {
+            self.send(&[CMD_LAMP_ARRAY, 0x00])?;
+        }
+        Ok(())
     }
 
     fn send_led_counts(&mut self) -> Result<()> {
@@ -505,6 +511,22 @@ impl RgbController for GigabyteFusionController {
         }
         self.apply(mask)?;
         self.active_mode = mode_idx;
+        Ok(())
+    }
+
+    fn reacquire(&mut self) -> Result<()> {
+        // The next command does this when it is the first one.
+        if !self.prepared {
+            return Ok(());
+        }
+        // Do not clear the effect registers as `prepare` does. The zones that the
+        // next command does not change would stay dark.
+        self.take_control()?;
+        self.send(&[CMD_BEAT, 0x00])?;
+        if let Some(mask) = self.disabled_effects {
+            self.send(&[CMD_STRIP_EFFECT_DISABLE, mask])?;
+            std::thread::sleep(STRIP_SETTLE);
+        }
         Ok(())
     }
 
@@ -705,5 +727,32 @@ mod tests {
             let dev = test_device(GIGABYTE_VID, 0x5702, 0, page, usage);
             assert_eq!(GigabyteFusionDriver.matches(&dev), want);
         }
+    }
+
+    #[test]
+    fn reacquire_takes_control_again_and_keeps_the_zones() {
+        let handle = MockHidHandle::new();
+        let mut info = report();
+        info[11] = 0x02; // The controller has a LampArray.
+        handle.push_feature_response(info);
+        let dev = test_device(GIGABYTE_VID, 0x5702, 0, 0xFF89, 0xCC);
+        let mut ctrl = GigabyteFusionController::new(&dev, Box::new(handle.clone())).unwrap();
+        ctrl.reacquire().unwrap();
+        assert_eq!(handle.recorded_feature_writes().len(), 1, "no lighting yet");
+
+        ctrl.set_zone_leds(0, &[Rgb::new(1, 2, 3)]).unwrap();
+        ctrl.set_zone_leds(1, &[Rgb::new(1, 2, 3)]).unwrap();
+        let before = handle.recorded_feature_writes().len();
+        ctrl.reacquire().unwrap();
+        ctrl.set_zone_leds(1, &[Rgb::new(4, 5, 6)]).unwrap();
+        assert_eq!(
+            handle.recorded_feature_writes()[before..],
+            [
+                pkt(&[0x48, 0x00]),
+                pkt(&[0x31, 0x00]),
+                pkt(&[0x32, 0x03]),
+                pkt(&[0x59, 0, 0, 3, 4, 5, 6]),
+            ]
+        );
     }
 }

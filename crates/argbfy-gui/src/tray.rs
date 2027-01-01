@@ -3,47 +3,16 @@
 use crate::backend::{Backend, Status, Target};
 use crate::icons::tray_pixmaps;
 use crate::instance;
+use crate::tray_state::{
+    ordered_profiles, tray_profile_groups, View, LUMINOSITY_STEPS, REFRESH_INTERVAL,
+};
 use crate::worker::{Command, Event, Worker};
 use argbfy_core::config::AppConfig;
-use argbfy_core::profile::{group_profiles, list_profiles, Profile};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{MenuItem, Tray};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-
-const LUMINOSITY_STEPS: &[(u8, &str)] = &[
-    (100, "100%"),
-    (75, "75%"),
-    (50, "50%"),
-    (25, "25%"),
-    (10, "10%"),
-    (0, "0% (Off)"),
-];
-
-/// What the icon and its menu show.
-#[derive(Debug, Clone, PartialEq)]
-struct View {
-    profiles: Vec<Profile>,
-    active_profile: Option<String>,
-    luminosity: u8,
-    devices: usize,
-    busy: bool,
-}
-
-impl View {
-    fn new(status: Status, profiles: Vec<Profile>) -> Self {
-        Self {
-            profiles,
-            active_profile: status.active_profile,
-            luminosity: status.luminosity,
-            devices: status.devices.len(),
-            busy: status.busy,
-        }
-    }
-}
+use std::time::Instant;
 
 /// Keeps the last view. Each update sends the menu to the desktop shell again,
 /// so the tray updates only after a change.
@@ -134,32 +103,6 @@ fn send(worker: &SharedWorker, command: Command) -> u64 {
     worker.send(command)
 }
 
-/// Profiles ordered by category, then by name.
-pub fn ordered_profiles() -> Vec<Profile> {
-    list_profiles()
-}
-
-/// Tray "Quick Profiles" layout: one submenu per non-empty category, in
-/// display order, listing (profile name, is_active) entries sorted by name.
-pub fn tray_profile_groups(
-    profiles: &[Profile],
-    active: Option<&str>,
-) -> Vec<(String, Vec<(String, bool)>)> {
-    group_profiles(profiles)
-        .into_iter()
-        .map(|(cat, items)| {
-            let entries = items
-                .into_iter()
-                .map(|p| {
-                    let checked = active.is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
-                    (p.name, checked)
-                })
-                .collect();
-            (cat.label().to_string(), entries)
-        })
-        .collect()
-}
-
 impl Tray for ArgbfyTray {
     fn id(&self) -> String {
         "argbfy".into()
@@ -182,11 +125,7 @@ impl Tray for ArgbfyTray {
             icon_name: "argbfy-symbolic".into(),
             icon_pixmap: Vec::new(),
             title: "ARGBfy".into(),
-            description: format!(
-                "{} | {}%",
-                self.view.active_profile.as_deref().unwrap_or("No profile"),
-                self.view.luminosity
-            ),
+            description: self.view.summary(),
         }
     }
 
@@ -195,18 +134,7 @@ impl Tray for ArgbfyTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let header = format!(
-            "{}  |  {}%  |  {} controller{}{}",
-            self.view.active_profile.as_deref().unwrap_or("No profile"),
-            self.view.luminosity,
-            self.view.devices,
-            if self.view.devices == 1 { "" } else { "s" },
-            if self.view.busy {
-                "  |  daemon busy"
-            } else {
-                ""
-            }
-        );
+        let header = self.view.header();
 
         let mut profile_items: Vec<MenuItem<Self>> = Vec::new();
         for (cat_label, entries) in

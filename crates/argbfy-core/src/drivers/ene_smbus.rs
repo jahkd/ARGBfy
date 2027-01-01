@@ -349,6 +349,11 @@ impl RgbController for EneSmbusController {
         self.write_reg(ENE_REG_APPLY, ENE_APPLY_VAL)
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        self.direct = false;
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx != 0 {
             return Err(ControllerError::InvalidZone(zone_idx, 1));
@@ -519,5 +524,24 @@ mod tests {
         assert_eq!(ctrl.info().driver, "asus-gpu-i2c");
         assert_eq!(ctrl.info().name, card.name);
         assert_eq!(ctrl.total_leds(), 22);
+    }
+
+    #[test]
+    fn reacquire_sends_the_direct_mode_again() {
+        let mut bus = MockSmbusBus::new(chipset());
+        add_ene(&bus, 0x70, b"DIMM_LED-0102", 0x02, 2);
+        let dev = probe_ene(&mut bus).remove(0);
+        let mut ctrl = EneSmbusController::new(Box::new(bus.clone()), dev);
+        let mut frame = |reacquire: bool| {
+            bus.clear_ops();
+            if reacquire {
+                ctrl.reacquire().unwrap();
+            }
+            ctrl.set_all_leds(&[Rgb::new(1, 2, 3); 2]).unwrap();
+            bus.recorded_writes()
+        };
+        let first = frame(false);
+        assert_ne!(frame(false), first);
+        assert_eq!(frame(true), first);
     }
 }

@@ -4,6 +4,22 @@ This file lists the notable changes in each ARGBfy release.
 It uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Tray icon on Windows.** It has the same menu as on Linux. `argbfy-gui` starts it, and the login entry starts it too.
+- **`argbfy dynamic-lighting <status|take|release>`** on Windows. It selects who controls the LEDs: ARGBfy or Windows Dynamic Lighting. The tray menu has the same switch.
+
+### Fixed
+- **Windows Dynamic Lighting and Armoury Crate replaced the lighting of ARGBfy.** Windows controlled the same mainboard LEDs through a second interface. ARGBfy now sets Dynamic Lighting to off for the controllers that it uses. It changes no other device. The uninstaller restores the setting.
+- **Commands had no effect after another program or the firmware changed the mode of a controller.** Some drivers sent the software mode only at the start, so the controller ignored later colors. ARGBfy still reported a success. A lighting command now sends the mode again. This fix is for Linux and Windows, with and without the daemon. It applies to these drivers:
+  - Mainboards, memory, and graphics cards: ASUS Aura, Gigabyte RGB Fusion 2, ENE SMBus, Kingston Fury, and GPU I2C.
+  - Hubs and coolers: Cooler Master, Corsair Hydro Platinum, Corsair iCUE LINK, and Lian Li Uni Hub SL.
+  - Peripherals: ASUS ROG, HyperX, Keychron, Logitech, QMK, Razer, SteelSeries, Wooting, and HID LampArray devices.
+  - Network: Twinkly and the OpenRGB bridge.
+  - Programs that use the OpenRGB SDK server of the daemon.
+- **Setup did not close the ARGBfy window before an upgrade.**
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

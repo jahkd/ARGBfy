@@ -439,6 +439,14 @@ impl RgbController for TwinklyController {
         self.set_zone_leds(0, &vec![fill; count])
     }
 
+    fn reacquire(&mut self) -> Result<()> {
+        let mut session = lock_session(&self.session);
+        if matches!(session.mode, Some((LedMode::Realtime, _))) {
+            session.mode = None;
+        }
+        Ok(())
+    }
+
     fn set_zone_leds(&mut self, zone_idx: usize, colors: &[Rgb]) -> Result<()> {
         if zone_idx != 0 {
             return Err(ControllerError::InvalidZone(zone_idx, 1));
@@ -634,5 +642,19 @@ mod tests {
     fn twinkly_limits_the_reported_led_count() {
         let (ctrl, _, _) = setup(r#"{"number_of_led":4000000000}"#);
         assert_eq!(ctrl.zones()[0].leds_count, TWINKLY_MAX_LEDS);
+    }
+
+    #[test]
+    fn reacquire_sends_the_realtime_mode_again() {
+        let (mut ctrl, http, _) = setup(r#"{"number_of_led":1}"#);
+        for _ in 0..2 {
+            http.push_response(200, OK);
+        }
+        ctrl.set_zone_leds(0, &[RED]).unwrap();
+        ctrl.set_zone_leds(0, &[RED]).unwrap();
+        assert_eq!(requests(&http), ["led/mode rt"]);
+        ctrl.reacquire().unwrap();
+        ctrl.set_zone_leds(0, &[RED]).unwrap();
+        assert_eq!(requests(&http), ["led/mode rt"]);
     }
 }

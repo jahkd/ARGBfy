@@ -26,3 +26,6 @@ libc = "0.2"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 hidapi = "2.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry.workspace = true

@@ -9,7 +9,7 @@ ARGBfy/
 |   |-- argbfy-core/        Library: drivers, transports, color, config, profiles,
 |   |                       animation, hotplug watcher, IPC, updater
 |   |-- argbfy-cli/         argbfy: CLI and daemon
-|   `-- argbfy-gui/         argbfy-gui: egui window, Linux tray, Windows daemon start
+|   `-- argbfy-gui/         argbfy-gui: egui window, Linux tray, Windows tray and daemon start
 |-- docs/                   Guides for developers
 |-- packaging/windows/      package.ps1 and the Inno Setup script (argbfy.iss)
 |-- scripts/
@@ -39,7 +39,7 @@ The Linux jobs run in an `ubuntu:22.04` container. The programs must run with gl
 - **Runtime folder.** Without `XDG_RUNTIME_DIR`, the sockets are in `/run/user/<uid>`, then `/tmp/argbfy-<uid>` (mode `0700`), then the `run` folder in the configuration folder.
 - **Console.** `argbfy.exe` is a console program. `argbfy-gui.exe` uses the Windows subsystem and opens no console window.
 - **Linux only.** The `ksni` tray, udev rules, the systemd user service, SMBus/I2C, and serial strips.
-- **Windows only.** `argbfy-gui --minimized` starts `argbfy.exe daemon` with `CREATE_NO_WINDOW` (see `crates/argbfy-gui/src/win_daemon.rs`). The window uses the port `127.0.0.1:47392` as its single-instance lock.
+- **Windows only.** `argbfy-gui --minimized` starts `argbfy.exe daemon` with `CREATE_NO_WINDOW` (see `crates/argbfy-gui/src/win_daemon.rs`). Then it shows the tray icon with `Shell_NotifyIconW` (`win_tray.rs`). The mutex `Local\ARGBfyTray` permits one icon for each login session. Both trays use `tray_state.rs`. The window uses the port `127.0.0.1:47392` as its single-instance lock.
 
 ## Daemon
 
@@ -50,6 +50,8 @@ The daemon (`argbfy daemon`) holds the controllers open. The CLI, the GUI, and t
 | `daemon.rs` | Main loop, requests, and hotplug. |
 | `lighting.rs` | The list of lighting actions, and the replay after a rescan. |
 | `animator.rs` | Software effects. |
+| `takeover.rs` | Control of Windows Dynamic Lighting. |
+| `windows_lighting.rs` | The command `argbfy dynamic-lighting`. |
 | `unit.rs` | The systemd user service. |
 
 ### Start
@@ -78,6 +80,36 @@ The daemon rescans when one of these conditions occurs:
 After a rescan, the daemon sends the lighting of each controller and each zone again. It identifies a controller by its configuration key, not by its index. A resource that a driver rejects, but that the OS can open, does not cause a rescan loop.
 
 `EndpointRetrier` tries unreachable WLED, Twinkly, and OpenRGB bridge endpoints again after 5, 15, and 30 seconds, and then every 60 seconds.
+
+### Windows Dynamic Lighting
+
+Some controllers have a HID LampArray interface and a vendor interface for the same LEDs. Windows controls the LampArray interface. `argbfy_core::dynamic_lighting` changes the value `AmbientLightingEnabled` in `HKCU\Software\Microsoft\Lighting\Devices\<device>`. It changes only devices that have the USB ID of a controller in the action list.
+
+1. Each lighting command takes the controller. The daemon also checks the devices every 2 seconds, and takes only devices that it did not take before. So it does not undo a change that the user makes in Windows.
+2. ARGBfy writes the previous value to `%LOCALAPPDATA%\ARGBfy\dynamic-lighting.json` before the change. `argbfy dynamic-lighting release` and the uninstaller restore it.
+3. When Windows releases an ASUS mainboard, the firmware starts its own effect and ignores Direct packets. The daemon sends the lighting again after 0.5, 2, 5, 15, and 30 seconds. It calls `RgbController::reacquire` first, so that the driver sends the Direct mode again.
+4. `take_dynamic_lighting = false` in `config.toml` stops the takeover. Then a lighting command returns a warning.
+
+ARGBfy does not use the LampArray interface of these controllers. For example, Windows shows an ASUS mainboard with all its headers as one lamp.
+
+### Mode Recovery
+
+Another RGB program, the firmware, or Windows can change the mode of a controller. A driver that sends its mode one time only then sends colors that the controller ignores. This can occur on Linux and Windows.
+
+1. Each lighting command calls `RgbController::reacquire` first. The daemon and the GUI without a daemon use `ModeKeeper` for this.
+2. `ModeKeeper` calls it at most one time each second for a controller. So a slider does not send the mode for each step.
+3. The OpenRGB SDK server calls it at the start of a color stream, and again after a pause of 1 second. So a stream does not flicker.
+4. A peripheral driver implements `Protocol::reacquire`. The test helper `assert_reacquire_sends_the_mode_again` compares the packets with the first frame.
+5. `reacquire` sends only packets that the driver also sends at the start. It must not send a command that saves to flash or EEPROM.
+
+These drivers implement it. The other drivers send the mode with each update.
+
+| Type | Drivers |
+|---|---|
+| Mainboards, memory, graphics cards | `asus_aura.rs`, `gigabyte.rs`, `ene_smbus.rs`, `dram_smbus.rs` (Kingston Fury), `gpu_i2c.rs` |
+| Hubs and coolers | `coolermaster.rs`, `corsair_hydro_platinum.rs`, `corsair_icue.rs`, `lianli.rs` |
+| Peripherals | `asus_rog_peripherals.rs`, `hid_lamparray.rs`, `hyperx.rs`, `logitech.rs`, `qmk_openrgb.rs`, `razer.rs`, `steelseries.rs`, `wooting.rs` |
+| Network | `twinkly.rs`, `openrgb_sdk.rs` (the bridge) |
 
 ### Requests
 

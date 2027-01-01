@@ -722,6 +722,12 @@ impl AsusProtocol {
 }
 
 impl Protocol for AsusProtocol {
+    fn reacquire(&mut self) -> Result<()> {
+        self.initialized = false;
+        self.direct = false;
+        Ok(())
+    }
+
     fn write_frame(&mut self, colors: &[Rgb]) -> Result<()> {
         self.initialize()?;
         if !self.direct {
@@ -742,7 +748,9 @@ impl Protocol for AsusProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drivers::peripheral::test_util::{hid_info, padded};
+    use crate::drivers::peripheral::test_util::{
+        assert_reacquire_sends_the_mode_again, hid_info, padded,
+    };
     use crate::transport::{MockHidHandle, MockHidTransport};
 
     const C: Rgb = Rgb::new(1, 2, 3);
@@ -1089,5 +1097,14 @@ mod tests {
             effect(0x879E, "Breathing"),
             [padded(&[0xEC, 0x3B, 0, 2, 1, 2, 3, 0, 2], 65)]
         );
+    }
+
+    #[test]
+    fn reacquire_sends_the_start_packets_again() {
+        for family in [Family::Ally, Family::StrixLc, Family::Evolve] {
+            let pid = MODELS.iter().find(|m| m.family == family).unwrap().pid;
+            let (mut ctrl, reports) = open(pid);
+            assert_reacquire_sends_the_mode_again(ctrl.as_mut(), &reports);
+        }
     }
 }

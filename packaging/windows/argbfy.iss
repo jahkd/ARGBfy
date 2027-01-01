@@ -46,7 +46,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-Name: "autostart"; Description: "Start the ARGBfy daemon at login and apply the startup profile"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "autostart"; Description: "Start the ARGBfy daemon and the tray icon at login, and apply the startup profile"; GroupDescription: "Startup:"; Flags: unchecked
 Name: "addtopath"; Description: "Add ARGBfy CLI (argbfy.exe) to user PATH"; GroupDescription: "CLI:"; Flags: checkedonce
 
 [Files]
@@ -66,17 +66,18 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-; Start the daemon again if Setup stopped it for an upgrade.
-Filename: "{app}\argbfy-gui.exe"; Parameters: "--minimized"; Flags: runhidden; Check: SetupStoppedDaemon
+; Start the daemon and the tray again if Setup stopped them for an upgrade.
+; The tray continues to run, so Setup must not wait for it.
+Filename: "{app}\argbfy-gui.exe"; Parameters: "--minimized"; Flags: nowait runhidden; Check: SetupStoppedPrograms
 Filename: "{app}\argbfy-gui.exe"; Description: "Launch ARGBfy"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var
-  DaemonStopped: Boolean;
+  ProgramsStopped: Boolean;
 
-function SetupStoppedDaemon: Boolean;
+function SetupStoppedPrograms: Boolean;
 begin
-  Result := DaemonStopped;
+  Result := ProgramsStopped;
 end;
 
 function IsRunning(ExeName: string): Boolean;
@@ -113,7 +114,7 @@ var
 begin
   if not IsRunning('argbfy.exe') then
     exit;
-  DaemonStopped := True;
+  ProgramsStopped := True;
   Accepted := Exec(ExpandConstant('{app}\argbfy.exe'), 'stop', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
   if Accepted and WaitForExit('argbfy.exe') then
@@ -123,22 +124,40 @@ begin
   WaitForExit('argbfy.exe');
 end;
 
-procedure CloseWindow;
+{ Close the window and the tray icon. They are two processes of one program. }
+procedure CloseGui;
 var
   ResultCode: Integer;
 begin
   if not IsRunning('argbfy-gui.exe') then
     exit;
+  ProgramsStopped := True;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM argbfy-gui.exe', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
+  if WaitForExit('argbfy-gui.exe') then
+    exit;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM argbfy-gui.exe', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
   WaitForExit('argbfy-gui.exe');
+end;
+
+{ Restore the Dynamic Lighting settings that ARGBfy changed. }
+procedure ReleaseDynamicLighting;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{app}\argbfy.exe'), 'dynamic-lighting release --once', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if FileExists(ExpandConstant('{app}\argbfy.exe')) then
+  begin
+    CloseGui;
     StopDaemon;
+  end;
 end;
 
 { Remove only the exact folder of ARGBfy. Keep all other items of the user PATH. }
@@ -172,8 +191,9 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    CloseWindow;
+    CloseGui;
     StopDaemon;
+    ReleaseDynamicLighting;
   end;
   if CurUninstallStep = usPostUninstall then
   begin

@@ -394,6 +394,18 @@ impl ActionList {
         self.entries.last().map(|e| e.lighting.label())
     }
 
+    /// Controllers that have an entry in the list.
+    pub fn controlled(&self, ctrls: &[Box<dyn RgbController>]) -> Vec<usize> {
+        let keys = device_keys(ctrls);
+        (0..ctrls.len())
+            .filter(|&i| {
+                self.entries
+                    .iter()
+                    .any(|e| e.device.as_ref().is_none_or(|d| *d == keys[i]))
+            })
+            .collect()
+    }
+
     /// True when a command is for a controller that is not connected now.
     pub fn has_absent_device(&self, ctrls: &[Box<dyn RgbController>]) -> bool {
         let keys = device_keys(ctrls);
